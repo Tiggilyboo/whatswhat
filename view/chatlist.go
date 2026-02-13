@@ -7,7 +7,6 @@ import (
 
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 	"github.com/diamondburned/gotk4/pkg/pango"
-	"github.com/tiggilyboo/whatswhat/db"
 	"github.com/tiggilyboo/whatswhat/view/models"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -26,22 +25,41 @@ type chatItemRow struct {
 	status               *gtk.Image
 }
 
-func NewChatRow(ctx context.Context, parent UiParent, chat *db.Conversation) (*chatItemRow, error) {
-	//fmt.Println("NewChatRow")
-	client := parent.GetChatClient()
-	contacts, err := parent.GetContacts()
+type conversationInfoSource struct {
+	parent UiParent
+	ctx    context.Context
+}
+
+func (s conversationInfoSource) DeviceJID() *types.JID { return s.parent.GetDeviceJID() }
+func (s conversationInfoSource) PushName() string      { return s.parent.GetSelfPushName() }
+func (s conversationInfoSource) GetContact(jid types.JID) (types.ContactInfo, error) {
+	return s.parent.GetContactsPort().GetContact(s.ctx, jid)
+}
+func (s conversationInfoSource) GetGroupInfo(jid types.JID) (*types.GroupInfo, error) {
+	return s.parent.GetContactsPort().GetGroupInfo(s.ctx, jid)
+}
+func (s conversationInfoSource) GetNewsletterName(jid types.JID) (string, error) {
+	return s.parent.GetContactsPort().GetNewsletterName(s.ctx, jid)
+}
+
+func NewChatRow(ctx context.Context, parent UiParent, chatJID types.JID, chatName string, unread uint, lastMessageTimestamp time.Time) (*chatItemRow, error) {
+	//logDebug("NewChatRow")
+	source := conversationInfoSource{parent: parent, ctx: ctx}
+	contacts, err := parent.GetContactsPort().GetAllContacts(ctx)
 	if err != nil {
 		return nil, err
 	}
-	pushNames, err := parent.GetPushNames()
-	if err != nil {
-		return nil, err
+	pushNames := make(map[types.JID]string)
+	if deviceJID := parent.GetDeviceJID(); deviceJID != nil {
+		dbPushNames, err := parent.GetPushNameRepo().Get(ctx, *deviceJID)
+		if err != nil {
+			return nil, err
+		}
+		for jid, pn := range dbPushNames {
+			pushNames[jid] = pn
+		}
 	}
-	unread := uint(0)
-	if chat.UnreadCount != nil {
-		unread = uint(*chat.UnreadCount)
-	}
-	chatInfo, err := models.GetConversationModel(client, contacts, pushNames, chat.ChatJID, chat.Name, unread, chat.LastMessageTimestamp, false)
+	chatInfo, err := models.GetConversationModel(source, contacts, pushNames, chatJID, chatName, unread, lastMessageTimestamp, false)
 	if err != nil {
 		return nil, fmt.Errorf("Error GetConversationModel: %s", err.Error())
 	}
@@ -105,18 +123,25 @@ func (ci *chatItemRow) Update(ctx context.Context, model *models.ConversationMod
 	ci.status = status
 	ci.uiTop.Prepend(status)
 
-	chatDb := ci.parent.GetChatDB()
-	client := ci.parent.GetChatClient()
-	deviceJID := client.Store.ID
-	pushNames, err := ci.parent.GetPushNames()
-	if err != nil {
-		pushNames = make(map[types.JID]*db.PushName, 0)
+	messageRepo := ci.parent.GetMessageRepo()
+	deviceJID := ci.parent.GetDeviceJID()
+	if deviceJID == nil {
+		return fmt.Errorf("device JID unavailable")
+	}
+	pushNames := make(map[types.JID]string, 0)
+	if repo := ci.parent.GetPushNameRepo(); repo != nil && deviceJID != nil {
+		dbPushNames, err := repo.Get(ctx, *deviceJID)
+		if err == nil {
+			for jid, pn := range dbPushNames {
+				pushNames[jid] = pn
+			}
+		}
 	}
 
-	mostRecentMessages, err := chatDb.Message.GetBetween(ctx, *deviceJID, model.ChatJID, nil, nil, 1)
+	mostRecentMessages, err := messageRepo.GetBetween(ctx, *deviceJID, model.ChatJID, nil, nil, 1)
 	if err != nil {
-		fmt.Printf("Unable to load last message for: %s", model.ChatJID)
-		mostRecentMessages = make([]*db.Message, 0)
+		logDebugf("Unable to load last message for: %s", model.ChatJID)
+		mostRecentMessages = nil
 	}
 
 	var lastMessageText *string
@@ -124,9 +149,9 @@ func (ci *chatItemRow) Update(ctx context.Context, model *models.ConversationMod
 	if len(mostRecentMessages) > 0 {
 		pushName := mostRecentMessages[0].SenderJID.User
 		if dbPushName, ok := pushNames[mostRecentMessages[0].SenderJID.ToNonAD()]; ok {
-			pushName = dbPushName.Name
+			pushName = dbPushName
 		}
-		messageModel, err := models.GetMessageModel(client, pushName, mostRecentMessages[0])
+		messageModel, err := models.GetMessageModel(pushName, mostRecentMessages[0])
 		if err == nil {
 			lastMessageTrimmed := fmt.Sprintf("%.*s", 35, messageModel.Message)
 			lastMessageText = &lastMessageTrimmed
@@ -166,21 +191,15 @@ type ChatListUiView struct {
 	chats    []*chatItemRow
 	contacts map[types.JID]types.ContactInfo
 
-	ctx       context.Context
-	cancel    context.CancelFunc
+	lifecycle *Lifecycle
 	evtHandle uint32
 }
 
 func NewChatListView(parent UiParent) *ChatListUiView {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	v := ChatListUiView{
-		ctx:    ctx,
-		cancel: cancel,
-		parent: parent,
+		lifecycle: NewLifecycle(),
+		parent:    parent,
 	}
-	context.AfterFunc(ctx, v.Close)
 
 	v.view = gtk.NewBox(gtk.OrientationVertical, 0)
 
@@ -215,37 +234,41 @@ func (ch *ChatListUiView) chatEventHandler(evt interface{}) {
 
 	switch evt.(type) {
 	case *events.Connected:
-		fmt.Println("chatEventHandler: Connected")
-		ch.login.SetVisible(false)
-		ch.chatList.SetVisible(false)
-		ch.parent.QueueMessage(ChatListView, nil)
+		logDebug("chatEventHandler: Connected")
+		ch.parent.GetUIExecutor().Post(func() {
+			ch.login.SetVisible(false)
+			ch.chatList.SetVisible(false)
+			ch.parent.QueueMessage(ChatListView, nil)
+		})
 
 	case *events.Disconnected:
-		fmt.Println("chatEventHandler: Disconnected")
-		ch.Close()
-		ch.login.SetVisible(true)
-		ch.chatList.SetVisible(false)
+		logDebug("chatEventHandler: Disconnected")
+		ch.parent.GetUIExecutor().Post(func() {
+			ch.Close()
+			ch.login.SetVisible(true)
+			ch.chatList.SetVisible(false)
+		})
 
 	case *events.LoggedOut:
-		fmt.Println("chatEventHandler: Logged out")
-		ch.Close()
-		ch.login.SetVisible(true)
-		ch.chatList.SetVisible(false)
+		logDebug("chatEventHandler: Logged out")
+		ch.parent.GetUIExecutor().Post(func() {
+			ch.Close()
+			ch.login.SetVisible(true)
+			ch.chatList.SetVisible(false)
+		})
 	}
 }
 
 func (ch *ChatListUiView) Done() <-chan struct{} {
-	return ch.ctx.Done()
+	return ch.lifecycle.Done()
 }
 
 func (ch *ChatListUiView) Close() {
-	chat := ch.parent.GetChatClient()
+	chat := ch.parent.GetSessionPort()
 	if ch.evtHandle != 0 && chat != nil {
 		chat.RemoveEventHandler(ch.evtHandle)
 	}
-	if ch.cancel != nil {
-		ch.cancel()
-	}
+	ch.lifecycle.Close()
 	ch.chatList.SetVisible(false)
 	ch.login.SetVisible(true)
 }
@@ -261,7 +284,7 @@ func (ch *ChatListUiView) handleChatSelected(row *gtk.ListBoxRow) {
 	if !row.IsSelected() {
 		return
 	}
-	fmt.Printf("Selected chat row: %s\n", row.Index())
+	logDebugf("Selected chat row: %d\n", row.Index())
 
 	if row.Index() >= len(ch.chats) || row.Index() < 0 {
 		ch.parent.QueueMessage(ErrorView, fmt.Errorf("Invalid chat row index: %d", row.Index()))
@@ -279,7 +302,7 @@ func (ch *ChatListUiView) handleChatSelected(row *gtk.ListBoxRow) {
 }
 
 func (ch *ChatListUiView) Update(msg *UiMessage) (Response, error) {
-	fmt.Println("ChatListUiView.Update: Invoked")
+	logDebug("ChatListUiView.Update: Invoked")
 
 	// Clear any old state
 	initialize := false
@@ -290,28 +313,33 @@ func (ch *ChatListUiView) Update(msg *UiMessage) (Response, error) {
 		initialize = true
 	}
 
-	client := ch.parent.GetChatClient()
-	if client == nil || !client.IsConnected() {
+	client := ch.parent.GetSessionPort()
+	if client == nil {
 		ch.login.SetVisible(true)
 		ch.chatList.SetVisible(false)
 		return msg.Intent, nil
 	}
 
 	if initialize {
-		if ch.cancel != nil {
-			ch.cancel()
-		}
+		ch.lifecycle.Close()
 		if ch.evtHandle != 0 {
 			ch.Close()
 		}
 	}
-	ch.ctx, ch.cancel = context.WithTimeout(context.Background(), 2*time.Second)
-	defer ch.cancel()
 
 	if initialize || ch.evtHandle == 0 {
-		// Bind the event handler
+		// Bind event handler before connectivity checks so we can react to
+		// subsequent Connected events after QR success.
 		ch.evtHandle = client.AddEventHandler(ch.chatEventHandler)
 	}
+
+	if !client.IsConnected() {
+		ch.login.SetVisible(true)
+		ch.chatList.SetVisible(false)
+		return msg.Intent, nil
+	}
+
+	ctx := ch.lifecycle.ResetTimeout(2 * time.Second)
 
 	if !client.IsLoggedIn() {
 		ch.login.SetVisible(true)
@@ -319,22 +347,23 @@ func (ch *ChatListUiView) Update(msg *UiMessage) (Response, error) {
 		return msg.Intent, nil
 	}
 
-	fmt.Println("Getting conversations from chat DB...")
-	chatDb := ch.parent.GetChatDB()
+	logDebug("Getting conversations from chat DB...")
+	conversationRepo := ch.parent.GetConversationRepo()
 	archived := false
-	conversations, err := chatDb.Conversation.GetRecent(ch.ctx, *ch.parent.GetDeviceJID(), 100, archived)
+	conversations, err := conversationRepo.GetRecent(ctx, *ch.parent.GetDeviceJID(), 100, archived)
 	if err != nil {
 		return ResponsePushView, fmt.Errorf("Error getting recent conversations: %s", err.Error())
 	}
 
-	fmt.Printf("Got %s conversations\n", len(conversations))
+	logDebugf("Got %d conversations\n", len(conversations))
 
 	ch.chatList.UnselectAll()
 	ch.chatList.RemoveAll()
 
 	chats := make([]*chatItemRow, len(conversations))
 	for i, convo := range conversations {
-		chatRow, err := NewChatRow(ch.ctx, ch.parent, convo)
+		unread := uint(convo.UnreadCount)
+		chatRow, err := NewChatRow(ctx, ch.parent, convo.ChatJID, convo.Name, unread, convo.LastMessageTimestamp)
 		if err != nil {
 			return ResponsePushView, fmt.Errorf("Error creating chat row: %s", err.Error())
 		}
@@ -342,7 +371,7 @@ func (ch *ChatListUiView) Update(msg *UiMessage) (Response, error) {
 		// By default don't process any selection until a user clicks the item
 		chatRow.SetSelectable(false)
 
-		//fmt.Printf("Appending %s into row index: %d\n", chatRow.chat.Name, i)
+		//logDebugf("Appending %s into row index: %d\n", chatRow.chat.Name, i)
 		ch.chatList.Append(chatRow)
 		chats[i] = chatRow
 	}
@@ -357,6 +386,6 @@ func (ch *ChatListUiView) Update(msg *UiMessage) (Response, error) {
 	ch.chatList.SetVisible(true)
 	ch.login.SetVisible(false)
 
-	fmt.Println("ChatListUiView: Done")
+	logDebug("ChatListUiView: Done")
 	return msg.Intent, nil
 }

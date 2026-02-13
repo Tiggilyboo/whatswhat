@@ -8,46 +8,36 @@ import (
 	"time"
 
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
-	"github.com/diamondburned/gotk4/pkg/gdkpixbuf/v2"
 	"github.com/diamondburned/gotk4/pkg/glib/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 	"github.com/diamondburned/gotk4/pkg/pango"
-	"github.com/tiggilyboo/whatswhat/db"
 	"github.com/tiggilyboo/whatswhat/view/models"
-	"go.mau.fi/whatsmeow/appstate"
-	"go.mau.fi/whatsmeow/proto/waE2E"
-
-	"go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
-	"google.golang.org/protobuf/proto"
 )
 
 type statusRowUi struct {
 	*gtk.ListBoxRow
-	parent   UiParent
-	ui       *gtk.Box
-	spinner  *gtk.Spinner
-	button   *gtk.Button
-	status   *gtk.Label
-	feedback chan interface{}
-	ctx      context.Context
-	cancel   context.CancelFunc
+	parent    UiParent
+	ui        *gtk.Box
+	spinner   *gtk.Spinner
+	button    *gtk.Button
+	status    *gtk.Label
+	feedback  chan interface{}
+	lifecycle *Lifecycle
 }
 
 func NewStatusRowUi(parent UiParent, buttonLabel string, initialStatus string) *statusRowUi {
 	ui := gtk.NewBox(gtk.OrientationVertical, 0)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
 	rowUi := statusRowUi{
 		ListBoxRow: gtk.NewListBoxRow(),
+		parent:     parent,
 		spinner:    gtk.NewSpinner(),
 		button:     gtk.NewButtonWithLabel(buttonLabel),
 		status:     gtk.NewLabel(initialStatus),
 		feedback:   make(chan interface{}),
-		ctx:        ctx,
-		cancel:     cancel,
+		lifecycle:  NewLifecycle(),
 	}
 	rowUi.SetVisible(false)
 
@@ -75,32 +65,36 @@ func NewStatusRowUi(parent UiParent, buttonLabel string, initialStatus string) *
 }
 
 func (sr *statusRowUi) SetLoading(status string) {
-	sr.SetVisible(true)
-	sr.button.SetVisible(false)
-	sr.spinner.SetVisible(true)
-	sr.status.SetLabel(status)
-	sr.status.SetVisible(true)
+	sr.parent.GetUIExecutor().Post(func() {
+		sr.SetVisible(true)
+		sr.button.SetVisible(false)
+		sr.spinner.SetVisible(true)
+		sr.status.SetLabel(status)
+		sr.status.SetVisible(true)
+	})
 }
 
 func (sr *statusRowUi) SetLoaded() {
-	sr.SetVisible(true)
-	sr.button.SetVisible(true)
-	sr.spinner.SetVisible(false)
-	sr.status.SetVisible(false)
+	sr.parent.GetUIExecutor().Post(func() {
+		sr.SetVisible(true)
+		sr.button.SetVisible(true)
+		sr.spinner.SetVisible(false)
+		sr.status.SetVisible(false)
+	})
 }
 
 func (sr *statusRowUi) SetStatus(status string) {
-	sr.SetVisible(true)
-	sr.button.SetVisible(false)
-	sr.spinner.SetVisible(false)
-	sr.status.SetVisible(true)
-	sr.status.SetLabel(status)
+	sr.parent.GetUIExecutor().Post(func() {
+		sr.SetVisible(true)
+		sr.button.SetVisible(false)
+		sr.spinner.SetVisible(false)
+		sr.status.SetVisible(true)
+		sr.status.SetLabel(status)
+	})
 }
 
 func (sr *statusRowUi) consumeFeedback() {
 	for feedback := range sr.feedback {
-		defer sr.cancel()
-
 		switch v := feedback.(type) {
 		case error:
 			sr.SetStatus(v.Error())
@@ -164,14 +158,21 @@ func NewMessageRowUi(parent UiParent, message *models.MessageModel, loadedChan c
 	} else if len(message.PushName) > 0 {
 		senderText = message.PushName
 	} else {
-		pushNames, err := parent.GetPushNames()
-		if err == nil {
-			if pushName, ok := pushNames[message.SenderJID]; ok {
-				senderText = pushName.Name
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		pushNames := make(map[types.JID]string)
+		if deviceJID := parent.GetDeviceJID(); deviceJID != nil {
+			if dbPushNames, err := parent.GetPushNameRepo().Get(ctx, *deviceJID); err == nil {
+				for jid, pn := range dbPushNames {
+					pushNames[jid] = pn
+				}
 			}
 		}
+		if pushName, ok := pushNames[message.SenderJID]; ok {
+			senderText = pushName
+		}
 		if len(senderText) == 0 {
-			contacts, err := parent.GetContacts()
+			contacts, err := parent.GetContactsPort().GetAllContacts(ctx)
 			if err != nil {
 				if !message.IsGroup {
 					senderText = message.SenderJID.User
@@ -256,16 +257,18 @@ func (mr *messageRowUi) handleRowVisible() {
 }
 
 func (mr *messageRowUi) downloadMediaContent() ([]byte, error) {
-	mediaBytes, err := mr.parent.GetChatClient().Download(mr.message.Media)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	mediaBytes, err := mr.parent.GetMessagingPort().Download(ctx, mr.message.Media)
 	if err != nil {
-		fmt.Printf("Unable to get media: %s", err.Error())
+		logDebugf("Unable to get media: %s", err.Error())
 		return nil, err
 	}
 	return mediaBytes, nil
 }
 
 func (mr *messageRowUi) populateMediaContent() {
-	fmt.Printf("populateMediaContent: loaded %v, downloaded: %v, msgID: %s", mr.loaded, mr.downloaded, mr.message.ID)
+	logDebugf("populateMediaContent: loaded %v, downloaded: %v, msgID: %s", mr.loaded, mr.downloaded, mr.message.ID)
 	if !mr.loaded {
 		return
 	}
@@ -273,61 +276,75 @@ func (mr *messageRowUi) populateMediaContent() {
 		return
 	}
 
-	fmt.Printf("populateMediaContent: locking")
-	mr.lock.Lock()
-	fmt.Printf("populateMediaContent: locked")
-
-	if mr.uiMediaWidgets != nil {
-		for _, widget := range mr.uiMediaWidgets {
-			mr.uiMedia.Remove(widget)
+	logDebugf("populateMediaContent: locking")
+	var spinner *gtk.Spinner
+	var label *gtk.Label
+	mr.parent.GetUIExecutor().Post(func() {
+		mr.lock.Lock()
+		defer mr.lock.Unlock()
+		logDebugf("populateMediaContent: locked")
+		if mr.uiMediaWidgets != nil {
+			for _, widget := range mr.uiMediaWidgets {
+				mr.uiMedia.Remove(widget)
+			}
 		}
-	}
-	spinner := gtk.NewSpinner()
-	spinner.SetSpinning(true)
-	label := gtk.NewLabel("Downloading...")
-
-	mr.uiMediaWidgets = []gtk.Widgetter{label, spinner}
-	mr.uiMedia.Append(label)
-	mr.uiMedia.Append(spinner)
-
-	mr.lock.Unlock()
-	fmt.Printf("populateMediaContent: unlocked")
+		spinner = gtk.NewSpinner()
+		spinner.SetSpinning(true)
+		label = gtk.NewLabel("Downloading...")
+		mr.uiMediaWidgets = []gtk.Widgetter{label, spinner}
+		mr.uiMedia.Append(label)
+		mr.uiMedia.Append(spinner)
+	})
+	logDebugf("populateMediaContent: unlocked")
 
 	mediaBytes, err := mr.downloadMediaContent()
 	if err != nil {
-		label.SetLabel(fmt.Sprintf("Error downloading: %s", err))
-		spinner.SetVisible(false)
+		mr.parent.GetUIExecutor().Post(func() {
+			label.SetLabel(fmt.Sprintf("Error downloading: %s", err))
+			spinner.SetVisible(false)
+		})
 		return
 	}
 
-	err = mr.updateMediaContent(mediaBytes)
-	if err != nil {
-		label.SetLabel(fmt.Sprintf("Error updating media: %s", err))
-		return
-	}
-
-	mr.lock.Lock()
-	mr.downloaded = true
-	mr.lock.Unlock()
-	fmt.Printf("populateMediaContent: done, downloaded")
+	mr.parent.GetUIExecutor().Post(func() {
+		err = mr.updateMediaContent(mediaBytes)
+		if err != nil {
+			label.SetLabel(fmt.Sprintf("Error updating media: %s", err))
+			return
+		}
+		mr.lock.Lock()
+		mr.downloaded = true
+		mr.lock.Unlock()
+	})
+	logDebugf("populateMediaContent: done, downloaded")
 }
 
-func (mr *messageRowUi) getScaledMediaDimensions() (int, int) {
-	imageWidth, imageHeight := 0, 0
-	w, h := mr.parent.GetWindowSize()
-	if mediaWithDims, ok := mr.message.Media.(models.MediaMessageWithDimensions); ok {
-		imageWidth = int(mediaWithDims.GetWidth())
-		imageHeight = int(mediaWithDims.GetHeight())
+func (mr *messageRowUi) getScaledMediaDimensions(imageWidth, imageHeight int) (int, int) {
+	windowW, _ := mr.parent.GetWindowSize()
+	maxWidth := 420
+	if windowW > 140 {
+		candidate := windowW - 96
+		if candidate < maxWidth {
+			maxWidth = candidate
+		}
 	}
-	fmt.Printf("Loading image with dimensions: %d x %d into window with %d x %d", imageWidth, imageHeight, w, h)
-	if imageWidth > w-20 {
-		scale := float32(w) / float32(imageWidth)
-		scaledH := scale * float32(imageHeight)
-		h = int(scaledH)
+	if maxWidth < 240 {
+		maxWidth = 240
 	}
 
-	return w, h
-
+	if imageWidth <= 0 || imageHeight <= 0 {
+		return maxWidth, maxWidth
+	}
+	// Keep a readable render target width; ContentFitContain preserves aspect ratio.
+	scale := float64(maxWidth) / float64(imageWidth)
+	scaledH := int(float64(imageHeight) * scale)
+	if scaledH < 120 {
+		scaledH = 120
+	}
+	if scaledH > 520 {
+		scaledH = 520
+	}
+	return maxWidth, scaledH
 }
 
 func (mr *messageRowUi) updateMediaContent(mediaBytes []byte) error {
@@ -335,7 +352,7 @@ func (mr *messageRowUi) updateMediaContent(mediaBytes []byte) error {
 	defer mr.lock.Unlock()
 
 	if mr.uiMediaWidgets != nil {
-		fmt.Println("Removing existing media widgets: %d\n", len(mr.uiMediaWidgets))
+		logDebugf("Removing existing media widgets: %d\n", len(mr.uiMediaWidgets))
 		for _, widget := range mr.uiMediaWidgets {
 			if widget == nil {
 				continue
@@ -347,31 +364,27 @@ func (mr *messageRowUi) updateMediaContent(mediaBytes []byte) error {
 
 	switch mr.message.MsgType {
 	case models.MessageTypeImage:
-		w, h := mr.getScaledMediaDimensions()
-
 		var mediaWidget gtk.Widgetter
 		if mediaBytes != nil {
-			fmt.Printf("Loading %d image bytes\n", len(mediaBytes))
+			logDebugf("Loading %d image bytes\n", len(mediaBytes))
 
 			mediaGlibBytes := glib.NewBytes(mediaBytes)
 			mediaTexture, err := gdk.NewTextureFromBytes(mediaGlibBytes)
 			if err != nil {
 				return err
 			}
-			fmt.Printf("Getting pixbuf from texture")
-			mediaPixbuf := gdk.PixbufGetFromTexture(mediaTexture)
-			fmt.Printf("ScaleSimple: %d x %d\n", w, h)
-			mediaPixbuf = mediaPixbuf.ScaleSimple(w, h, gdkpixbuf.InterpBilinear)
-			mediaTexture = gdk.NewTextureForPixbuf(mediaPixbuf)
-			fmt.Printf("Resized image to %d x %d\n", w, h)
-			if w <= 0 || h <= 0 {
-				w = mediaTexture.IntrinsicWidth()
-				h = mediaTexture.IntrinsicHeight()
-			}
-			mediaImage := gtk.NewImage()
-			mediaImage.SetFromPaintable(mediaTexture)
-			mediaImage.SetSizeRequest(w, h)
-			mediaWidget = mediaImage
+			imageW := mediaTexture.IntrinsicWidth()
+			imageH := mediaTexture.IntrinsicHeight()
+			w, h := mr.getScaledMediaDimensions(imageW, imageH)
+
+			mediaPicture := gtk.NewPictureForPaintable(mediaTexture)
+			mediaPicture.SetCanShrink(false)
+			mediaPicture.SetContentFit(gtk.ContentFitContain)
+			mediaPicture.SetSizeRequest(w, h)
+			mediaPicture.SetHExpand(true)
+			mediaPicture.SetHAlign(gtk.AlignStart)
+			mediaPicture.SetVAlign(gtk.AlignStart)
+			mediaWidget = mediaPicture
 		} else {
 			mediaContainer := gtk.NewBox(gtk.OrientationHorizontal, 5)
 			fileInfo := mr.message.Media.GetMimetype()
@@ -397,12 +410,12 @@ func (mr *messageRowUi) updateMediaContent(mediaBytes []byte) error {
 		mr.uiMedia.Append(mediaWidget)
 
 	case models.MessageTypeVideo:
-		fmt.Println("Video messages not implemented")
+		logDebug("Video messages not implemented")
 	case models.MessageTypeAudio:
-		fmt.Println("Audio messages not implemented")
+		logDebug("Audio messages not implemented")
 	case models.MessageTypeDocument:
 		if mediaBytes != nil {
-			fmt.Printf("Loading %d document bytes\n", len(mediaBytes))
+			logDebugf("Loading %d document bytes\n", len(mediaBytes))
 
 			return nil
 		}
@@ -418,7 +431,7 @@ func (mr *messageRowUi) updateMediaContent(mediaBytes []byte) error {
 		uiDocument.Append(documentLabel)
 		documentButton := gtk.NewButtonFromIconName("folder-download-symbolic")
 		documentButton.ConnectClicked(func() {
-			mr.populateMediaContent()
+			go mr.populateMediaContent()
 		})
 		uiDocument.Append(documentButton)
 
@@ -445,25 +458,27 @@ func (mr *messageRowUi) loadRowContent() {
 		return
 	}
 
-	fmt.Printf("messageRowUi.loadRowContent")
-	if !mr.loaded && message.Media != nil {
-		err := mr.updateMediaContent(nil)
-		if err != nil {
-			fmt.Printf("Unable to update media content UI: %s", err.Error())
+	logDebugf("messageRowUi.loadRowContent")
+	mr.parent.GetUIExecutor().Post(func() {
+		if !mr.loaded && message.Media != nil {
+			err := mr.updateMediaContent(nil)
+			if err != nil {
+				logDebugf("Unable to update media content UI: %s", err.Error())
+			}
 		}
-	}
 
-	mr.lock.Lock()
-	defer mr.lock.Unlock()
+		mr.lock.Lock()
+		defer mr.lock.Unlock()
 
-	if len(message.Message) > 0 {
-		mr.text.SetMarkup(message.Message)
-	}
-	mr.loaded = true
+		if len(message.Message) > 0 {
+			mr.text.SetMarkup(message.Message)
+		}
+		mr.loaded = true
 
-	idx := mr.ListBoxRow.Index()
-	mr.loadedChan <- idx
-	fmt.Printf("messageRowUi.loadRowContent: Row %d Loaded", idx)
+		idx := mr.ListBoxRow.Index()
+		mr.loadedChan <- idx
+		logDebugf("messageRowUi.loadRowContent: Row %d Loaded", idx)
+	})
 }
 
 type ChatUiView struct {
@@ -484,17 +499,13 @@ type ChatUiView struct {
 	closed              bool
 	messageLoaded       chan int
 	lock                sync.RWMutex
-	ctx                 context.Context
-	cancel              context.CancelFunc
+	lifecycle           *Lifecycle
 	evtHandle           uint32
 }
 
 func NewChatView(parent UiParent) *ChatUiView {
-	ctx, cancel := context.WithCancel(context.Background())
-
 	v := ChatUiView{
-		ctx:           ctx,
-		cancel:        cancel,
+		lifecycle:     NewLifecycle(),
 		parent:        parent,
 		messageLoaded: make(chan int),
 		closed:        true,
@@ -520,13 +531,11 @@ func NewChatView(parent UiParent) *ChatUiView {
 	v.viewport = gtk.NewViewport(nil, v.messageList.Adjustment())
 	v.viewport.SetChild(v.messageList)
 	v.viewport.SetScrollToFocus(true)
-	v.viewport.SetVScrollPolicy(gtk.ScrollablePolicy(gtk.ScrollEnd))
 
 	v.scrolledUi = gtk.NewScrolledWindow()
 	v.scrolledUi.SetPolicy(gtk.PolicyNever, gtk.PolicyAutomatic)
 	v.scrolledUi.SetChild(v.viewport)
 	v.scrolledUi.SetPropagateNaturalHeight(true)
-	v.scrolledUi.SetChild(v.messageList)
 	v.scrolledUi.ConnectEdgeOvershot(v.handleMessageListEdgeOvershot)
 	v.Box.Append(v.scrolledUi)
 
@@ -548,13 +557,7 @@ func NewChatView(parent UiParent) *ChatUiView {
 }
 
 func (ch *ChatUiView) newTaskWithTimeout(timeout time.Duration) {
-	ch.lock.Lock()
-	defer ch.lock.Unlock()
-
-	if ch.cancel != nil {
-		ch.cancel()
-	}
-	ch.ctx, ch.cancel = context.WithTimeout(context.Background(), timeout)
+	ch.lifecycle.ResetTimeout(timeout)
 }
 
 func (ch *ChatUiView) Title() string {
@@ -566,7 +569,7 @@ func (ch *ChatUiView) Title() string {
 }
 
 func (ch *ChatUiView) Done() <-chan struct{} {
-	return ch.ctx.Done()
+	return ch.lifecycle.Done()
 }
 
 func (ch *ChatUiView) ChatJID() types.JID {
@@ -574,43 +577,42 @@ func (ch *ChatUiView) ChatJID() types.JID {
 }
 
 func (ch *ChatUiView) Close() {
-	fmt.Println("ChatUiView.Close: Started")
+	logDebug("ChatUiView.Close: Started")
 	ch.lock.Lock()
 	defer ch.lock.Unlock()
 
-	chat := ch.parent.GetChatClient()
+	chat := ch.parent.GetSessionPort()
 	if ch.evtHandle != 0 && chat != nil {
 		chat.RemoveEventHandler(ch.evtHandle)
 	}
-	if ch.cancel != nil {
-		ch.cancel()
-	}
+	ch.lifecycle.Close()
+	ch.statusRow.lifecycle.Close()
 	ch.customScrolled = false
 	ch.customScrollMessage = nil
 	ch.closed = true
-	fmt.Println("ChatUiView.Close: Done")
+	logDebug("ChatUiView.Close: Done")
 }
 
 func (ch *ChatUiView) chatEventHandler(evt interface{}) {
 	switch v := evt.(type) {
 	case *events.Connected:
-		fmt.Println("ChatUiView.chatEventHandler: Connected")
+		logDebug("ChatUiView.chatEventHandler: Connected")
 		ch.parent.QueueMessageWithIntent(ChatListView, nil, ResponseBackView)
 
 	case *events.Disconnected:
-		fmt.Println("ChatUiView.chatEventHandler: Disconnected")
+		logDebug("ChatUiView.chatEventHandler: Disconnected")
 		ch.parent.QueueMessageWithIntent(ChatListView, nil, ResponseBackView)
 
 	case *events.LoggedOut:
-		fmt.Println("ChatUiView.chatEventHandler: Logged out")
+		logDebug("ChatUiView.chatEventHandler: Logged out")
 		ch.parent.QueueMessageWithIntent(ChatListView, nil, ResponseBackView)
 	case *events.Message:
-		fmt.Println("ChatUiView got message: %v", v)
+		logDebugf("ChatUiView got message: %v\n", v)
 	}
 }
 
 func (ch *ChatUiView) handleScrollToMessage(rowIndex int) {
-	fmt.Printf("handleScrollToMessage: %d\n", rowIndex)
+	logDebugf("handleScrollToMessage: %d\n", rowIndex)
 	ch.lock.Lock()
 	defer ch.lock.Unlock()
 
@@ -623,14 +625,14 @@ func (ch *ChatUiView) handleScrollToMessage(rowIndex int) {
 
 	var messageRow *messageRowUi
 	if !ch.customScrolled {
-		//fmt.Printf("Message loaded, scrolling to last row\n")
+		//logDebugf("Message loaded, scrolling to last row\n")
 		messageRow = ch.messageRows[len(ch.messageRows)-1]
 	} else {
 		if ch.customScrollMessage == nil {
 			return
 		}
 
-		//fmt.Printf("Message loaded, scrolling to row %v\n", ch.customScrollMessage)
+		//logDebugf("Message loaded, scrolling to row %v\n", ch.customScrollMessage)
 		messageRow = ch.customScrollMessage
 	}
 	if messageRow == nil {
@@ -641,38 +643,20 @@ func (ch *ChatUiView) handleScrollToMessage(rowIndex int) {
 
 func (ch *ChatUiView) consumeMessageLoadedChannel() {
 	for rowIndex := range ch.messageLoaded {
-		ch.handleScrollToMessage(rowIndex)
+		idx := rowIndex
+		ch.parent.GetUIExecutor().Post(func() {
+			ch.handleScrollToMessage(idx)
+		})
 	}
 }
 
 func (ch *ChatUiView) chatLoadedMarkRead(chatJID types.JID, lastMessageTimestamp time.Time, read bool) {
-
-	// Until this is merged: https://github.com/tulir/whatsmeow/pull/691/
-	if lastMessageTimestamp.IsZero() {
-		lastMessageTimestamp = time.Now()
-	}
-	mutationInfo := appstate.MutationInfo{
-		Index:   []string{appstate.IndexMarkChatAsRead, chatJID.String()},
-		Version: 3,
-		Value: &waSyncAction.SyncActionValue{
-			MarkChatAsReadAction: &waSyncAction.MarkChatAsReadAction{
-				Read: proto.Bool(read),
-				MessageRange: &waSyncAction.SyncActionMessageRange{
-					LastMessageTimestamp: proto.Int64(lastMessageTimestamp.Unix()),
-				},
-			},
-		},
-	}
-	patchInfo := appstate.PatchInfo{
-		Type:      appstate.WAPatchRegularLow,
-		Mutations: []appstate.MutationInfo{mutationInfo},
-	}
-	///////
-
-	chat := ch.parent.GetChatClient()
-	err := chat.SendAppState(patchInfo)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	chat := ch.parent.GetMessagingPort()
+	err := chat.SendAppStateMarkRead(ctx, chatJID, lastMessageTimestamp, read)
 	if err != nil {
-		fmt.Printf("Unable to mark conversation read: %s", err)
+		logDebugf("Unable to mark conversation read: %s", err)
 		return
 	}
 
@@ -686,14 +670,14 @@ func (ch *ChatUiView) chatLoadedMarkRead(chatJID types.JID, lastMessageTimestamp
 	ch.lock.Unlock()
 
 	// Update the UI
-	fmt.Println("chatLoadedMarkRead: complete, updating ChatView with ResponseIgnore")
+	logDebug("chatLoadedMarkRead: complete, updating ChatView with ResponseIgnore")
 	ch.parent.QueueMessageWithIntent(ChatView, ch.chat, ResponseIgnore)
 }
 
 func (ch *ChatUiView) Update(msg *UiMessage) (Response, error) {
-	fmt.Printf("ChatUiView.Update: Invoked: %v", msg)
+	logDebugf("ChatUiView.Update: Invoked: %v", msg)
 
-	client := ch.parent.GetChatClient()
+	client := ch.parent.GetSessionPort()
 	if client == nil || !client.IsConnected() {
 		return msg.Intent, nil
 	}
@@ -765,7 +749,7 @@ func (ch *ChatUiView) Update(msg *UiMessage) (Response, error) {
 			return msg.Intent, nil
 		} else {
 			// Don't do anything, remain in the same chat
-			fmt.Printf("ChatUiView.Update: remaining in chat view with intent: %v\n", msg.Intent)
+			logDebugf("ChatUiView.Update: remaining in chat view with intent: %v\n", msg.Intent)
 		}
 
 	default:
@@ -773,18 +757,20 @@ func (ch *ChatUiView) Update(msg *UiMessage) (Response, error) {
 	}
 
 	if !client.IsLoggedIn() || ch.closed {
-		fmt.Println("ChatUiView.Update: is closed or logged out")
-		if ch.cancel != nil {
-			ch.cancel()
-		}
+		logDebug("ChatUiView.Update: is closed or logged out")
+		ch.lifecycle.Close()
 		return ResponseReplaceView, fmt.Errorf("Chat closed")
 	}
 
 	if !ch.closed {
-		fmt.Printf("Loading initial chat messages in %s", ch.chat.Name)
+		logDebugf("Loading initial chat messages in %s", ch.chat.Name)
 		ch.statusRow.SetLoading("Loading messages...")
 		// Fetch initial chat messages
-		go ch.LoadMessages(nil, &beforeTime, 30)
+		go func() {
+			ch.parent.GetUIExecutor().Post(func() {
+				ch.LoadMessages(nil, &beforeTime, 30)
+			})
+		}()
 	}
 
 	return msg.Intent, nil
@@ -855,26 +841,30 @@ func (ch *ChatUiView) binarySearchInsert(message *messageRowUi) int {
 
 func (ch *ChatUiView) LoadOlderMessages(limit int) {
 	oldest, _ := ch.getMessageTimestampRange()
-	go ch.LoadMessages(nil, &oldest, limit)
+	go func() {
+		ch.parent.GetUIExecutor().Post(func() {
+			ch.LoadMessages(nil, &oldest, limit)
+		})
+	}()
 }
 
 func (ch *ChatUiView) LoadMessages(startTimestamp *time.Time, endTimestamp *time.Time, limit int) {
-	fmt.Println("LoadMessages: %v, %v, %d", startTimestamp, endTimestamp, limit)
+	logDebugf("LoadMessages: %v, %v, %d\n", startTimestamp, endTimestamp, limit)
 	if ch.closed {
 		return
 	}
 	ch.newTaskWithTimeout(10 * time.Second)
-	defer ch.cancel()
+	ctx := ch.lifecycle.Context()
 
-	client := ch.parent.GetChatClient()
-	chatDB := ch.parent.GetChatDB()
+	source := conversationInfoSource{parent: ch.parent, ctx: ctx}
+	messageRepo := ch.parent.GetMessageRepo()
 	deviceJID := ch.parent.GetDeviceJID()
 	chatJID := ch.chat.ChatJID
-	if deviceJID == nil || chatDB == nil || client == nil {
+	if deviceJID == nil || messageRepo == nil {
 		return
 	}
 
-	messages, err := chatDB.Message.GetBetween(ch.ctx, *deviceJID, chatJID, startTimestamp, endTimestamp, limit)
+	messages, err := messageRepo.GetBetween(ctx, *deviceJID, chatJID, startTimestamp, endTimestamp, limit)
 	if err != nil {
 		ch.parent.QueueMessage(ErrorView, err)
 		return
@@ -882,7 +872,7 @@ func (ch *ChatUiView) LoadMessages(startTimestamp *time.Time, endTimestamp *time
 
 	lenMessages := len(messages)
 	lenOrig := len(ch.messageRows)
-	fmt.Printf("Got %d messages in chat %s for device %s\n", lenMessages, chatJID, deviceJID)
+	logDebugf("Got %d messages in chat %s for device %s\n", lenMessages, chatJID, deviceJID)
 
 	// Request more history
 	if lenMessages == 0 && lenOrig > 0 {
@@ -893,15 +883,21 @@ func (ch *ChatUiView) LoadMessages(startTimestamp *time.Time, endTimestamp *time
 		return
 	}
 
-	contacts, err := ch.parent.GetContacts()
+	contacts, err := ch.parent.GetContactsPort().GetAllContacts(ctx)
 	if err != nil {
-		fmt.Printf("Unable to load contacts for messages, some messages may be missing sender details: %s", err.Error())
+		logDebugf("Unable to load contacts for messages, some messages may be missing sender details: %s", err.Error())
 		contacts = make(map[types.JID]types.ContactInfo, 0)
 	}
-	pushNames, err := ch.parent.GetPushNames()
-	if err != nil {
-		fmt.Printf("Unable to load pushNames for messages, some messages may be missing sender details: %s", err.Error())
-		pushNames = make(map[types.JID]*db.PushName, 0)
+	pushNames := make(map[types.JID]string, 0)
+	if deviceJID != nil {
+		dbPushNames, err := ch.parent.GetPushNameRepo().Get(ctx, *deviceJID)
+		if err != nil {
+			logDebugf("Unable to load pushNames for messages, some messages may be missing sender details: %s", err.Error())
+		} else {
+			for jid, pn := range dbPushNames {
+				pushNames[jid] = pn
+			}
+		}
 	}
 
 	// Convert messages to models
@@ -918,15 +914,15 @@ func (ch *ChatUiView) LoadMessages(startTimestamp *time.Time, endTimestamp *time
 			continue
 		}
 		if message.Timestamp().IsZero() {
-			fmt.Printf("Found zero timestamp at %d: %v\n", lenMessages-i-1, message)
+			logDebugf("Found zero timestamp at %d: %v\n", lenMessages-i-1, message)
 			continue
 		}
 
 		// Resolve member details
-		senderMember := models.ResolveMember(client, contacts, pushNames, message.SenderJID)
+		senderMember := models.ResolveMember(source, contacts, pushNames, message.SenderJID)
 
 		// convert to UI model
-		model, err := models.GetMessageModel(client, senderMember.PushName, message)
+		model, err := models.GetMessageModel(senderMember.PushName, message)
 		if err != nil {
 			ch.parent.QueueMessage(ErrorView, fmt.Errorf("Unable to convert message event to message model: %v", err))
 			continue
@@ -941,7 +937,7 @@ func (ch *ChatUiView) LoadMessages(startTimestamp *time.Time, endTimestamp *time
 	j := 0
 	merged := make([]*messageRowUi, lenOrig+lenMessages)
 
-	fmt.Printf("Locking for inserting messages\n")
+	logDebugf("Locking for inserting messages\n")
 	ch.lock.Lock()
 
 	for i < lenOrig && j < lenMessages {
@@ -985,7 +981,7 @@ func (ch *ChatUiView) LoadMessages(startTimestamp *time.Time, endTimestamp *time
 
 	for i, messageRow := range ch.messageRows {
 		if messageRow == nil {
-			fmt.Printf("Message row %d is nil!\n", i)
+			logDebugf("Message row %d is nil!\n", i)
 			continue
 		}
 		if messageRow.message.Unread {
@@ -999,14 +995,14 @@ func (ch *ChatUiView) LoadMessages(startTimestamp *time.Time, endTimestamp *time
 	ch.statusRow.SetLoaded()
 
 	ch.lock.Unlock()
-	fmt.Printf("Unlocked after inserting messages\n")
+	logDebugf("Unlocked after inserting messages\n")
 
 	if !lastUnreadTimestamp.IsZero() {
-		fmt.Printf("Marking chat %s read, last read until: %s\n", chatJID, lastUnreadTimestamp)
+		logDebugf("Marking chat %s read, last read until: %s\n", chatJID, lastUnreadTimestamp)
 		go ch.chatLoadedMarkRead(chatJID, lastUnreadTimestamp, true)
 	}
 
-	fmt.Println("ChatUiView.LoadMessages completed")
+	logDebug("ChatUiView.LoadMessages completed")
 }
 
 func (ch *ChatUiView) getMessageTimestampRange() (time.Time, time.Time) {
@@ -1046,14 +1042,14 @@ func (ch *ChatUiView) getMessageTimestampRange() (time.Time, time.Time) {
 }
 
 func (ch *ChatUiView) loadMoreHistory() {
-	fmt.Println("loadMoreHistory")
+	logDebug("loadMoreHistory")
 
 ready:
 	for {
 		select {
-		case <-ch.ctx.Done():
+		case <-ch.lifecycle.Done():
 			return
-		case <-ch.statusRow.ctx.Done():
+		case <-ch.statusRow.lifecycle.Done():
 			if ch.closed {
 				return
 			}
@@ -1064,21 +1060,18 @@ ready:
 		}
 	}
 
-	fmt.Println("loadMoreHistory: Setting UI")
-	ch.lock.Lock()
-	ch.statusRow.ctx, ch.statusRow.cancel = context.WithTimeout(context.Background(), 10*time.Second)
+	logDebug("loadMoreHistory: Setting UI")
+	statusCtx := ch.statusRow.lifecycle.ResetTimeout(10 * time.Second)
 	ch.statusRow.SetLoading("Requesting for more messages...")
-	ch.lock.Unlock()
 
 	feedback := make(chan RequestInfo, 1)
-	go ch.parent.RequestHistory(ch.chat.ChatJID, 30, ch.statusRow.ctx, feedback)
-	go ch.consumeRequestFeedback(ch.statusRow.ctx, ch.statusRow.cancel, feedback)
-	fmt.Println("loadMoreHistory: Done")
+	go ch.parent.RequestHistory(ch.chat.ChatJID, 30, statusCtx, feedback)
+	go ch.consumeRequestFeedback(statusCtx, feedback)
+	logDebug("loadMoreHistory: Done")
 }
 
-func (ch *ChatUiView) consumeRequestFeedback(ctx context.Context, cancel context.CancelFunc, feedback chan RequestInfo) {
+func (ch *ChatUiView) consumeRequestFeedback(ctx context.Context, feedback chan RequestInfo) {
 	defer close(feedback)
-	defer cancel()
 
 	var info RequestInfo = nil
 ready:
@@ -1099,7 +1092,7 @@ ready:
 	defer ch.lock.Unlock()
 
 	if info == nil {
-		fmt.Println("Timeout waiting for message request")
+		logDebug("Timeout waiting for message request")
 		// timeout
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -1108,7 +1101,7 @@ ready:
 		})
 		ch.statusRow.SetStatus("Timeout, no messages received")
 	} else if info.Err() == nil {
-		fmt.Printf("Message request returned success: %v\n", info)
+		logDebugf("Message request returned success: %v\n", info)
 		onDemandInfo, ok := info.(*models.OnDemandRequestInfo)
 		if !ok {
 			ch.statusRow.SetStatus("Expected request info to be of type OnDemandRequestInfo")
@@ -1131,7 +1124,7 @@ ready:
 func (ch *ChatUiView) handleMessageListEdgeOvershot(posType gtk.PositionType) {
 	if posType == gtk.PosTop {
 		if ch.customScrolled && ch.customScrollMessage != nil {
-			fmt.Printf("Already requested for newest history: top")
+			logDebugf("Already requested for newest history: top")
 			return
 		}
 		ch.lock.Lock()
@@ -1140,7 +1133,7 @@ func (ch *ChatUiView) handleMessageListEdgeOvershot(posType gtk.PositionType) {
 		ch.lock.Unlock()
 
 		// Load new messages in history from the oldest loaded message timestamp
-		fmt.Printf("Got request to load older messages before oldest message\n")
+		logDebugf("Got request to load older messages before oldest message\n")
 		go ch.LoadOlderMessages(30)
 	}
 }
@@ -1155,14 +1148,15 @@ func (ch *ChatUiView) handleSendClicked() {
 
 	deviceJID := ch.parent.GetDeviceJID()
 	if deviceJID == nil {
-		fmt.Printf("DeviceJID empty when trying to send message\n")
+		logDebugf("DeviceJID empty when trying to send message\n")
 		ch.parent.QueueMessage(ChatListView, nil)
 		return
 	}
 
 	ch.newTaskWithTimeout(30 * time.Second)
-	context.AfterFunc(ch.ctx, func() {
-		ch.finishPendingMessage()
+	sendCtx := ch.lifecycle.Context()
+	context.AfterFunc(sendCtx, func() {
+		ch.parent.GetUIExecutor().Post(ch.finishPendingMessage)
 	})
 	ch.lock.Lock()
 	defer ch.lock.Unlock()
@@ -1171,7 +1165,7 @@ func (ch *ChatUiView) handleSendClicked() {
 	ch.composeText.SetEditable(false)
 
 	msgText := strings.Clone(ch.composeText.Text())
-	fmt.Printf("Send event: %s\n", msgText)
+	logDebugf("Send event: %s\n", msgText)
 
 	chatJID := ch.chat.ChatJID
 	msgModel := models.NewPendingMessage("Pending", chatJID, *deviceJID, "Me", msgText, models.MessageTypeText, nil)
@@ -1183,7 +1177,7 @@ func (ch *ChatUiView) handleSendClicked() {
 	ch.messageRows = append(ch.messageRows, pending)
 	ch.messagePending = pending
 
-	go ch.sendPendingMessage(ch.ctx, ch.cancel, &msgModel)
+	go ch.sendPendingMessage(sendCtx, &msgModel)
 }
 
 func (ch *ChatUiView) finishPendingMessage() {
@@ -1203,73 +1197,69 @@ func (ch *ChatUiView) finishPendingMessage() {
 	}
 
 	// Remove it, timed out
-	fmt.Printf("Removing pending message, timed out\n")
+	logDebugf("Removing pending message, timed out\n")
 	lastRow := ch.messageRows[len(ch.messageRows)-1]
 	if lastRow != ch.messagePending {
-		ch.parent.QueueMessage(ErrorView, fmt.Errorf("Pending message %s should be at end of chat, but was not!"))
+		ch.parent.QueueMessage(ErrorView, fmt.Errorf("Pending message should be at end of chat, but was not"))
 		return
 	}
 
-	ch.messageRows = ch.messageRows[:len(ch.messageRows)-2]
+	nextRows, err := trimPendingMessageRow(ch.messageRows, ch.messagePending)
+	if err != nil {
+		ch.parent.QueueMessage(ErrorView, err)
+		return
+	}
+	ch.messageRows = nextRows
 	ch.messageList.Remove(ch.messagePending)
+	ch.messagePending = nil
 
 	ch.parent.QueueMessage(ErrorView, fmt.Errorf("Timed out sending message"))
 }
 
-func (ch *ChatUiView) sendPendingMessage(ctx context.Context, cancel context.CancelFunc, msg *models.MessageModel) {
-	defer cancel()
+func trimPendingMessageRow(rows []*messageRowUi, pending *messageRowUi) ([]*messageRowUi, error) {
+	if len(rows) == 0 {
+		return rows, nil
+	}
+	lastRow := rows[len(rows)-1]
+	if lastRow != pending {
+		return nil, fmt.Errorf("pending message should be at end of chat, but was not")
+	}
+	return rows[:len(rows)-1], nil
+}
 
+func (ch *ChatUiView) sendPendingMessage(ctx context.Context, msg *models.MessageModel) {
 	if ch.messagePending == nil {
-		fmt.Printf("Error sending message: No pending message row\n")
+		logDebugf("Error sending message: No pending message row\n")
 		return
 	}
 	pending := ch.messagePending
 	if pending.message != msg {
-		fmt.Printf("Error sending message: Pending message row model does not match passed message\n")
+		logDebugf("Error sending message: Pending message row model does not match passed message\n")
 		return
 	}
 
-	fmt.Println("Sending message...")
-	message := waE2E.Message{
-		Conversation: &msg.Message,
-	}
-	client := ch.parent.GetChatClient()
-	sendReq, err := client.SendMessage(ctx, ch.chat.ChatJID, &message)
+	logDebug("Sending message...")
+	client := ch.parent.GetMessagingPort()
+	sendID, sentAt, err := client.SendText(ctx, ch.chat.ChatJID, msg.Message)
 	if err == nil {
 		deviceJID := ch.parent.GetDeviceJID()
 
-		pending.message.ID = sendReq.ID
-		pending.message.Timestamp = sendReq.Timestamp
+		pending.message.ID = sendID
+		pending.message.Timestamp = sentAt
 		pending.message.ChatJID = msg.ChatJID
 		pending.message.SenderJID = *deviceJID
-		pending.message.RawMessage = &message
 
-		dbMsg := msg.IntoDbMessage(deviceJID)
-		if err := dbMsg.SaveMessageData(); err != nil {
-			fmt.Printf("Error saving message data: %s", err.Error())
-			return
-		}
-
-		// Update our chat database with the message
-		chatDB := ch.parent.GetChatDB()
-		if err := chatDB.Message.Put(ctx, *deviceJID, ch.chat.ChatJID, []*db.Message{&dbMsg}); err != nil {
-			fmt.Printf("Error updating message database: %s", err.Error())
-			return
-		}
-
-		// Update our conversation with the last updated
-		err := chatDB.Conversation.UpdateLastMessageTimestamp(ctx, *deviceJID, ch.chat.ChatJID)
-		if err != nil {
-			fmt.Printf("Unable to update chat with last message time: %s", err.Error())
+		if err := ch.parent.PersistOutgoingMessage(ctx, pending.message); err != nil {
+			logDebugf("Error persisting outgoing message: %s", err.Error())
 			return
 		}
 
 		// Have the chat list update recents
 		ch.parent.QueueMessageWithIntent(ChatListView, nil, ResponseIgnore)
 
-		fmt.Printf("Sent message\n")
+		logDebugf("Sent message\n")
 	} else {
-		fmt.Printf("Error sending message: %s\n", err.Error())
+		logDebugf("Error sending message: %s\n", err.Error())
 		return
 	}
 }

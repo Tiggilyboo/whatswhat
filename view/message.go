@@ -10,22 +10,17 @@ import (
 
 type MessageUiView struct {
 	*gtk.Box
-	parent  UiParent
-	message *gtk.Label
-	ctx     context.Context
-	cancel  context.CancelFunc
+	parent    UiParent
+	message   *gtk.Label
+	lifecycle *Lifecycle
 }
 
 func NewMessageView(parent UiParent) *MessageUiView {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	v := MessageUiView{
-		ctx:     ctx,
-		cancel:  cancel,
-		parent:  parent,
-		Box:     gtk.NewBox(gtk.OrientationVertical, 0),
-		message: gtk.NewLabel(""),
+		lifecycle: NewLifecycle(),
+		parent:    parent,
+		Box:       gtk.NewBox(gtk.OrientationVertical, 0),
+		message:   gtk.NewLabel(""),
 	}
 	v.message.SetSingleLineMode(false)
 	v.message.SetWrapMode(pango.WrapWordChar)
@@ -41,13 +36,11 @@ func (m *MessageUiView) Title() string {
 }
 
 func (m *MessageUiView) Done() <-chan struct{} {
-	return m.ctx.Done()
+	return m.lifecycle.Done()
 }
 
 func (m *MessageUiView) Close() {
-	if m.cancel != nil {
-		m.cancel()
-	}
+	m.lifecycle.Close()
 }
 
 func (m *MessageUiView) WaitDoneThenClose(returnTo Message, intent Response) {
@@ -56,7 +49,7 @@ func (m *MessageUiView) WaitDoneThenClose(returnTo Message, intent Response) {
 }
 
 func (m *MessageUiView) Update(msg *UiMessage) (Response, error) {
-	fmt.Println("MessageUiView.Update: ", msg)
+	logDebug("MessageUiView.Update: ", msg)
 
 	switch payload := msg.Payload.(type) {
 	case error:
@@ -66,14 +59,14 @@ func (m *MessageUiView) Update(msg *UiMessage) (Response, error) {
 
 		// Wait for context to complete then go to passed view
 		payloadContext := payload.Payload.(context.Context)
-		m.ctx, m.cancel = context.WithCancel(payloadContext)
+		m.lifecycle.ResetFrom(payloadContext)
 		go m.WaitDoneThenClose(payload.Identifier, payload.Intent)
 
 	case nil:
 		m.message.SetLabel("Loading...")
 
 	default:
-		fmt.Printf("Assuming message payload is string: %v\n", payload)
+		logDebugf("Assuming message payload is string: %v\n", payload)
 		m.message.SetLabel(fmt.Sprint(msg.Payload))
 	}
 

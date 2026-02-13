@@ -2,7 +2,6 @@ package services
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 
@@ -93,11 +92,11 @@ func (n *NotificationService) sendNotification(notification *Notification) {
 	}
 	id, err := n.notifier.SendNotification(notifyNotification)
 	if err != nil {
-		fmt.Printf("error sending notification: %s\n", err.Error())
+		logErrorf("error sending notification id=%d: %v", notification.ID, err)
 		return
 	}
 
-	fmt.Printf("sent notification id: %v\n", id)
+	logDebugf("sent notification id=%d", id)
 	n.notificationsPending.Store(notification.ID, notification)
 }
 
@@ -109,7 +108,7 @@ func (n *NotificationService) Close() {
 }
 
 func (n *NotificationService) handleNotificationAction(s *notify.ActionInvokedSignal) {
-	fmt.Printf("Notification action invoked: %v Key: %v", s.ID, s.ActionKey)
+	logDebugf("notification action invoked id=%d key=%s", s.ID, s.ActionKey)
 	if sentNotification, ok := n.notificationsPending.Load(s.ID); ok {
 		n.notificationActionChan <- sentNotification.(*Notification)
 		n.notificationsPending.Delete(s.ID)
@@ -117,6 +116,6 @@ func (n *NotificationService) handleNotificationAction(s *notify.ActionInvokedSi
 }
 
 func (n *NotificationService) handleNotificationClosed(s *notify.NotificationClosedSignal) {
-	fmt.Printf("Notification close invoked: %v Reason: %v", s.ID, s.Reason)
+	logDebugf("notification closed id=%d reason=%d", s.ID, s.Reason)
 	n.notificationsPending.Delete(s.ID)
 }

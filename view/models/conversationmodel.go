@@ -4,10 +4,16 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/tiggilyboo/whatswhat/db"
-	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/types"
 )
+
+type ConversationInfoSource interface {
+	DeviceJID() *types.JID
+	PushName() string
+	GetContact(types.JID) (types.ContactInfo, error)
+	GetGroupInfo(types.JID) (*types.GroupInfo, error)
+	GetNewsletterName(types.JID) (string, error)
+}
 
 type ConversationMemberModel struct {
 	JID       types.JID
@@ -24,29 +30,30 @@ type ConversationModel struct {
 	LastMessageTimestamp time.Time
 }
 
-func ResolveMember(client *whatsmeow.Client, contacts map[types.JID]types.ContactInfo, pushNames map[types.JID]*db.PushName, contactJID types.JID) ConversationMemberModel {
+func ResolveMember(source ConversationInfoSource, contacts map[types.JID]types.ContactInfo, pushNames map[types.JID]string, contactJID types.JID) ConversationMemberModel {
 	nonAdJid := contactJID.ToNonAD()
 	var member *ConversationMemberModel
 
-	if contactJID == *client.Store.ID {
+	self := source.DeviceJID()
+	if self != nil && contactJID == *self {
 		member = &ConversationMemberModel{
 			JID:       contactJID,
-			FirstName: client.Store.PushName,
-			FullName:  client.Store.PushName,
-			PushName:  client.Store.PushName,
+			FirstName: source.PushName(),
+			FullName:  source.PushName(),
+			PushName:  source.PushName(),
 		}
 	} else if pushName, ok := pushNames[nonAdJid]; ok {
 		member = &ConversationMemberModel{
 			JID:       contactJID,
-			FirstName: pushName.Name,
-			FullName:  pushName.Name,
-			PushName:  pushName.Name,
+			FirstName: pushName,
+			FullName:  pushName,
+			PushName:  pushName,
 		}
 	} else {
 		otherContact, ok := contacts[nonAdJid]
 		if !ok {
 			var err error
-			otherContact, err = client.Store.Contacts.GetContact(nonAdJid)
+			otherContact, err = source.GetContact(nonAdJid)
 			if err == nil {
 				contacts[nonAdJid] = otherContact
 				ok = true
@@ -74,36 +81,39 @@ func ResolveMember(client *whatsmeow.Client, contacts map[types.JID]types.Contac
 	return *member
 }
 
-func GetConversationModel(client *whatsmeow.Client, contacts map[types.JID]types.ContactInfo, pushNames map[types.JID]*db.PushName, chatJID types.JID, chatName string, unread uint, lastMessageTime time.Time, detailed bool) (*ConversationModel, error) {
+func GetConversationModel(source ConversationInfoSource, contacts map[types.JID]types.ContactInfo, pushNames map[types.JID]string, chatJID types.JID, chatName string, unread uint, lastMessageTime time.Time, detailed bool) (*ConversationModel, error) {
 	var members []ConversationMemberModel
 	switch chatJID.Server {
 	case types.DefaultUserServer:
 		if detailed {
 			members = make([]ConversationMemberModel, 2)
-			members[0] = ResolveMember(client, contacts, pushNames, chatJID)
-			members[1] = ResolveMember(client, contacts, pushNames, *client.Store.ID)
+			members[0] = ResolveMember(source, contacts, pushNames, chatJID)
+			selfJID := source.DeviceJID()
+			if selfJID != nil {
+				members[1] = ResolveMember(source, contacts, pushNames, *selfJID)
+			}
 		}
 	case types.NewsletterServer:
 		if detailed {
-			info, err := client.GetNewsletterInfo(chatJID)
+			name, err := source.GetNewsletterName(chatJID)
 			if err != nil {
 				return nil, err
 			}
-			chatName = info.ThreadMeta.Name.Text
+			chatName = name
 		}
 		members = []ConversationMemberModel{}
 
 	case types.GroupServer:
 
 		if detailed {
-			info, err := client.GetGroupInfo(chatJID)
+			info, err := source.GetGroupInfo(chatJID)
 			if err != nil {
 				return nil, err
 			}
-			members := make([]ConversationMemberModel, len(info.Participants))
+			members = make([]ConversationMemberModel, len(info.Participants))
 			groupParticipants := info.Participants
 			for i, p := range groupParticipants {
-				members[i] = ResolveMember(client, contacts, pushNames, p.JID)
+				members[i] = ResolveMember(source, contacts, pushNames, p.JID)
 			}
 		}
 

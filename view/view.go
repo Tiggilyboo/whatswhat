@@ -4,8 +4,8 @@ import (
 	"context"
 
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
-	"github.com/tiggilyboo/whatswhat/db"
-	"go.mau.fi/whatsmeow"
+	"github.com/tiggilyboo/whatswhat/internal/ports"
+	"github.com/tiggilyboo/whatswhat/view/models"
 	"go.mau.fi/whatsmeow/types"
 )
 
@@ -53,11 +53,18 @@ type RequestInfo interface {
 type UiParent interface {
 	QueueMessage(v Message, payload interface{})
 	QueueMessageWithIntent(v Message, payload interface{}, intent Response)
-	GetChatClient() *whatsmeow.Client
-	GetChatDB() *db.Database
-	GetContacts() (map[types.JID]types.ContactInfo, error)
-	GetPushNames() (map[types.JID]*db.PushName, error)
+	GetUIExecutor() UIExecutor
+	GetSessionPort() ports.SessionPort
+	GetContactsPort() ports.ContactsPort
+	GetProfilePort() ports.ProfilePort
+	GetQRPort() ports.QRPort
+	GetMessagingPort() ports.MessagingPort
+	GetConversationRepo() ports.ConversationRepo
+	GetMessageRepo() ports.MessageRepo
+	GetPushNameRepo() ports.PushNameRepo
+	PersistOutgoingMessage(context.Context, *models.MessageModel) error
 	GetDeviceJID() *types.JID
+	GetSelfPushName() string
 	GetWindowSize() (int, int)
 	RequestHistory(chatJID types.JID, count int, ctx context.Context, feedback chan RequestInfo)
 }

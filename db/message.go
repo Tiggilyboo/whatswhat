@@ -86,7 +86,7 @@ func (m *Message) GetMassInsertValues() [4]any {
 	if m.Message != nil && m.MessageData == nil {
 		err := m.SaveMessageData()
 		if err != nil {
-			fmt.Printf("Error saving message %s data: %v", m.MessageID, m.MessageData)
+			logErrorf("error saving message data for message_id=%s: %v", m.MessageID, err)
 		}
 	}
 	return [4]any{m.SenderJID.ToNonAD(), m.MessageID, m.UnixTimestamp, m.MessageData}
@@ -126,7 +126,7 @@ func (m *Message) SaveMessageData() error {
 	}
 	m.MessageData = bytes
 
-	fmt.Printf("DBMessage.SaveMessageData: %v\n", m.MessageData)
+	logSQLTracef("serialized message data for message_id=%s bytes=%d", m.MessageID, len(m.MessageData))
 	return nil
 }
 
@@ -134,14 +134,14 @@ func (mq *MessageQuery) Put(ctx context.Context, deviceJID types.JID, chatJID ty
 	return mq.DoTxn(ctx, nil, func(ctx context.Context) error {
 		for _, chunk := range exslices.Chunk(messages, 50) {
 			query, params := batchInsertMessage.Build([2]any{deviceJID, chatJID}, chunk)
-			fmt.Printf("Query: %s\nParams: %v", query, params)
+			logSQLTracef("executing insert chunk query=%q params_count=%d", query, len(params))
 			result, err := mq.Exec(ctx, query, params...)
 			if err != nil {
-				fmt.Printf("Unable to execute: %s\nErr: %s", query, err.Error())
+				logErrorf("unable to execute message insert query=%q: %v", query, err)
 				return err
 			}
-			if count, err := result.RowsAffected(); err != nil {
-				fmt.Printf("Inserted %d\n", count)
+			if count, err := result.RowsAffected(); err == nil {
+				logSQLTracef("inserted_rows=%d", count)
 			}
 		}
 		return nil
@@ -210,7 +210,7 @@ func (mq *MessageQuery) GetBetween(ctx context.Context, deviceJID types.JID, cha
 func (mq *MessageQuery) DeleteBetween(ctx context.Context, deviceJID types.JID, chatJID types.JID, before, after uint64) error {
 	_, err := mq.Exec(ctx, deleteMessagesBetweenQuery, deviceJID, chatJID, before, after)
 	if err != nil {
-		fmt.Printf("Unable to execute: %s\n with params: %v\n", deleteMessagesBetweenQuery, []any{deviceJID, chatJID, before, after})
+		logErrorf("unable to execute delete-between query with params=%v: %v", []any{deviceJID, chatJID, before, after}, err)
 	}
 	return err
 }
@@ -218,7 +218,7 @@ func (mq *MessageQuery) DeleteBetween(ctx context.Context, deviceJID types.JID, 
 func (mq *MessageQuery) DeleteAll(ctx context.Context, deviceJID types.JID) error {
 	_, err := mq.Exec(ctx, deleteAllMessagesQuery, deviceJID)
 	if err != nil {
-		fmt.Printf("Unable to execute: %s\n with params: %v\n", deleteAllMessagesQuery, deviceJID)
+		logErrorf("unable to execute delete-all query with device_jid=%s: %v", deviceJID, err)
 	}
 	return err
 }
@@ -226,7 +226,7 @@ func (mq *MessageQuery) DeleteAll(ctx context.Context, deviceJID types.JID) erro
 func (mq *MessageQuery) DeleteAllInChat(ctx context.Context, deviceJID types.JID, chatJID types.JID) error {
 	_, err := mq.Exec(ctx, deleteMessagesForPortalQuery, deviceJID, chatJID)
 	if err != nil {
-		fmt.Printf("Unable to execute: %s\n with params: %v\n", deleteMessagesForPortalQuery, []any{deviceJID, chatJID})
+		logErrorf("unable to execute delete-in-chat query with params=%v: %v", []any{deviceJID, chatJID}, err)
 	}
 	return err
 }
@@ -234,7 +234,7 @@ func (mq *MessageQuery) DeleteAllInChat(ctx context.Context, deviceJID types.JID
 func (mq *MessageQuery) ConversationHasMessages(ctx context.Context, deviceJID types.JID, chatJID types.JID) (exists bool, err error) {
 	err = mq.QueryRow(ctx, conversationHasMessagesQuery, deviceJID, chatJID).Scan(&exists)
 	if err != nil {
-		fmt.Printf("Unable to execute: %s\n with params: %v\n", conversationHasMessagesQuery, []any{deviceJID, chatJID})
+		logErrorf("unable to execute has-messages query with params=%v: %v", []any{deviceJID, chatJID}, err)
 	}
 	return
 }

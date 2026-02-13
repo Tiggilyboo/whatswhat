@@ -25,11 +25,11 @@ const (
 			device_jid, jid, name
 		)
 		VALUES ($1, $2, $3)
-		ON CONFLICT (jid)
-		DO UPDATE SET name=whatsapp_history_sync_pushname.name
+		ON CONFLICT (device_jid, jid)
+		DO UPDATE SET name=excluded.name
 	`
 	getPushNamesQuery = `
-		SELECT jid, name FROM whatsapp_history_sync_pushname
+		SELECT device_jid, jid, name FROM whatsapp_history_sync_pushname
 		WHERE device_jid=$1
 	`
 
@@ -51,9 +51,10 @@ func (pq *PushNameQuery) Put(ctx context.Context, deviceJID types.JID, pushNames
 	return pq.DoTxn(ctx, nil, func(ctx context.Context) error {
 		for _, chunk := range exslices.Chunk(pushNames, 50) {
 			query, params := batchInsertPushName.Build([1]any{deviceJID}, chunk)
+			logSQLTracef("executing pushname upsert query=%q params_count=%d", query, len(params))
 			_, err := pq.Exec(ctx, query, params...)
 			if err != nil {
-				fmt.Printf("Unable to execute: %s\nErr: %s", query, err.Error())
+				logErrorf("unable to execute pushname upsert query=%q: %v", query, err)
 				return err
 			}
 		}
@@ -90,7 +91,7 @@ func (pq PushNameQuery) Get(ctx context.Context, deviceJID types.JID) (map[types
 	return pushNames, nil
 }
 
-func (pq PushNameQuery) DeleteAll(ctx context.Context) error {
-	_, err := pq.Exec(ctx, deletePushNameQuery)
+func (pq PushNameQuery) DeleteAll(ctx context.Context, deviceJID types.JID) error {
+	_, err := pq.Exec(ctx, deletePushNameQuery, deviceJID)
 	return err
 }

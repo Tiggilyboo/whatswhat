@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/dustin/go-humanize"
-	"github.com/tiggilyboo/whatswhat/db"
+	"github.com/tiggilyboo/whatswhat/internal/ports"
 	"go.mau.fi/whatsmeow"
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -141,7 +141,7 @@ func MessageEventShouldBeParsed(evt *events.Message) bool {
 		MessageShouldBeParsed(evt.RawMessage)
 }
 
-func (model *MessageModel) populateMessage(client *whatsmeow.Client, chatJID types.JID, msg *waE2E.Message) error {
+func (model *MessageModel) populateMessage(chatJID types.JID, msg *waE2E.Message) error {
 	switch {
 	case msg == nil:
 		model.MsgType = MessageTypeUnknown
@@ -211,7 +211,7 @@ func (model *MessageModel) populateMessage(client *whatsmeow.Client, chatJID typ
 		model.Message = msg.Chat.GetDisplayName()
 
 	case msg.CommentMessage != nil:
-		err := model.populateMessage(client, chatJID, msg.CommentMessage.Message)
+		err := model.populateMessage(chatJID, msg.CommentMessage.Message)
 		if err != nil {
 			return err
 		}
@@ -236,13 +236,13 @@ func (model *MessageModel) populateMessage(client *whatsmeow.Client, chatJID typ
 		model.Message = fmt.Sprintf("(%f, %f) %s\n%s\n%s\n%s", lmsg.GetDegreesLatitude(), lmsg.GetDegreesLongitude(), lmsg.GetName(), lmsg.GetAddress(), lmsg.GetURL(), lmsg.GetComment())
 
 	case msg.AssociatedChildMessage != nil:
-		model.populateMessage(client, chatJID, msg.AssociatedChildMessage.Message)
+		model.populateMessage(chatJID, msg.AssociatedChildMessage.Message)
 	case msg.GroupMentionedMessage != nil:
-		model.populateMessage(client, chatJID, msg.GroupMentionedMessage.Message)
+		model.populateMessage(chatJID, msg.GroupMentionedMessage.Message)
 	case msg.EditedMessage != nil:
-		model.populateMessage(client, chatJID, msg.EditedMessage.Message)
+		model.populateMessage(chatJID, msg.EditedMessage.Message)
 	case msg.EphemeralMessage != nil:
-		model.populateMessage(client, chatJID, msg.EphemeralMessage.Message)
+		model.populateMessage(chatJID, msg.EphemeralMessage.Message)
 
 	case msg.ImageMessage != nil:
 		model.convertMediaMessage(msg.ImageMessage)
@@ -268,7 +268,7 @@ func (model *MessageModel) populateMessage(client *whatsmeow.Client, chatJID typ
 	return nil
 }
 
-func GetMessageModel(client *whatsmeow.Client, pushName string, msg *db.Message) (*MessageModel, error) {
+func GetMessageModel(pushName string, msg *ports.MessageRecord) (*MessageModel, error) {
 	timestamp := msg.Timestamp()
 	if timestamp.IsZero() {
 		return nil, fmt.Errorf("GetMessageModel: timestamp zero")
@@ -279,7 +279,7 @@ func GetMessageModel(client *whatsmeow.Client, pushName string, msg *db.Message)
 		SenderJID:  msg.SenderJID,
 		PushName:   pushName,
 		IsFromMe:   msg.SenderJID == msg.DeviceJID.ToNonAD(),
-		IsGroup:    msg.SenderJID == types.GroupServerJID,
+		IsGroup:    msg.ChatJID.Server == types.GroupServer,
 		Timestamp:  timestamp,
 		RawMessage: msg.Message,
 		MsgType:    MessageTypeUnknown,
@@ -291,10 +291,10 @@ func GetMessageModel(client *whatsmeow.Client, pushName string, msg *db.Message)
 		if err := msg.LoadMessage(); err != nil {
 			return nil, fmt.Errorf("GetMessageModel LoadMessage: %s", err.Error())
 		}
-		fmt.Printf("LoadMessage from message data %s: %v\n", msg.MessageID, msg.Message)
+		logDebugf("LoadMessage from message data %s: %v\n", msg.MessageID, msg.Message)
 	}
 
-	if err := model.populateMessage(client, msg.ChatJID, msg.Message); err != nil {
+	if err := model.populateMessage(msg.ChatJID, msg.Message); err != nil {
 		return nil, fmt.Errorf("GetMessageModel populateMessage: %s", err.Error())
 	}
 
@@ -335,17 +335,17 @@ func (mm *MessageModel) convertRawTextToMarkup(msg *waE2E.Message) {
 		mm.Message = msg.GetConversation()
 	}
 
-	//fmt.Printf("Converting raw text to markup: %s", mm.Message)
+	//logDebugf("Converting raw text to markup: %s", mm.Message)
 	// Replace links with html
 	mm.Message = urlRegex.ReplaceAllStringFunc(mm.Message, func(match string) string {
 		return fmt.Sprintf(`<a href="%s">%s</a>`, match, match)
 	})
-	//fmt.Printf(" to: %s\n", mm.Message)
+	//logDebugf(" to: %s\n", mm.Message)
 }
 
-func (mm *MessageModel) IntoDbMessage(deviceJID *types.JID) db.Message {
+func (mm *MessageModel) IntoMessageRecord(deviceJID *types.JID) ports.MessageRecord {
 	ts := mm.Timestamp.Unix()
-	return db.Message{
+	return ports.MessageRecord{
 		DeviceJID:     *deviceJID,
 		ChatJID:       mm.ChatJID,
 		SenderJID:     mm.SenderJID,

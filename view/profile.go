@@ -13,21 +13,20 @@ import (
 	"github.com/diamondburned/gotk4/pkg/glib/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 	"github.com/diamondburned/gotk4/pkg/pango"
-	"go.mau.fi/whatsmeow"
+	"github.com/tiggilyboo/whatswhat/internal/ports"
 	"go.mau.fi/whatsmeow/types"
 )
 
 type ProfileUiView struct {
 	*gtk.Box
-	profile    *gtk.Image
+	profile    *gtk.Picture
 	noProfile  *gtk.Image
 	name       *gtk.Label
 	status     *gtk.Label
 	updateChan chan *profileUiViewUpdate
 
-	parent UiParent
-	ctx    context.Context
-	cancel context.CancelFunc
+	parent    UiParent
+	lifecycle *Lifecycle
 }
 
 type profileUiViewUpdate struct {
@@ -38,12 +37,8 @@ type profileUiViewUpdate struct {
 }
 
 func NewProfileUiView(parent UiParent) *ProfileUiView {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
 	v := ProfileUiView{
-		ctx:        ctx,
-		cancel:     cancel,
+		lifecycle:  NewLifecycle(),
 		parent:     parent,
 		updateChan: make(chan *profileUiViewUpdate),
 	}
@@ -58,7 +53,12 @@ func NewProfileUiView(parent UiParent) *ProfileUiView {
 	v.noProfile = gtk.NewImageFromIconName("avatar-default-symbolic")
 	v.noProfile.SetIconSize(gtk.IconSizeLarge)
 
-	v.profile = gtk.NewImage()
+	v.profile = gtk.NewPicture()
+	v.profile.SetCanShrink(false)
+	v.profile.SetContentFit(gtk.ContentFitContain)
+	v.profile.SetSizeRequest(192, 192)
+	v.profile.SetHAlign(gtk.AlignCenter)
+	v.profile.SetVAlign(gtk.AlignStart)
 	v.profile.SetVisible(false)
 
 	v.Box.Append(v.noProfile)
@@ -76,23 +76,24 @@ func (pv *ProfileUiView) Title() string {
 }
 
 func (pv *ProfileUiView) Update(msg *UiMessage) (Response, error) {
-	fmt.Println("ProfileUiView.Update: ", msg)
+	logDebug("ProfileUiView.Update: ", msg)
 
 	// Clear any old state
 	pv.name.SetLabel("...")
 	pv.status.SetLabel("...")
 	pv.noProfile.SetVisible(true)
-	pv.profile.Clear()
+	pv.profile.SetPaintable(nil)
 	pv.profile.SetVisible(false)
 
-	pv.ctx, pv.cancel = context.WithTimeout(context.Background(), 5*time.Second)
-	defer pv.cancel()
-
-	client := pv.parent.GetChatClient()
+	pv.lifecycle.ResetTimeout(5 * time.Second)
 
 	var userJID types.JID
 	if msg.Payload == nil {
-		userJID = client.Store.ID.ToNonAD()
+		deviceJID := pv.parent.GetDeviceJID()
+		if deviceJID == nil {
+			return ResponsePushView, fmt.Errorf("no device JID available")
+		}
+		userJID = deviceJID.ToNonAD()
 	} else {
 		switch msg.Payload.(type) {
 		case types.JID:
@@ -120,7 +121,7 @@ func (pv *ProfileUiView) Update(msg *UiMessage) (Response, error) {
 	ctx, payloadCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	go pv.getProfilePayload(ctx, payloadCancel, userJID)
 
-	fmt.Println("ProfileUiView.Update: Done, intent: %s", msg.Intent)
+	logDebugf("ProfileUiView.Update: Done, intent: %v\n", msg.Intent)
 	return msg.Intent, nil
 }
 
@@ -130,21 +131,19 @@ func (pv *ProfileUiView) queueUpdate(update *profileUiViewUpdate) {
 
 func (pv *ProfileUiView) consumeProfileUpdates() {
 	for update := range pv.updateChan {
-		glib.IdleAdd(func() {
-			fmt.Println("consumeProfileUpdates: ", update)
+		pv.parent.GetUIExecutor().Post(func() {
+			logDebug("consumeProfileUpdates: ", update)
 			pv.updateFromProfilePayload(update)
 		})
 	}
 }
 
 func (pv *ProfileUiView) Done() <-chan struct{} {
-	return pv.ctx.Done()
+	return pv.lifecycle.Done()
 }
 
 func (pv *ProfileUiView) Close() {
-	if pv.cancel != nil {
-		pv.cancel()
-	}
+	pv.lifecycle.Close()
 }
 
 func (pv *ProfileUiView) handleError(err error) {
@@ -163,20 +162,19 @@ func (pv *ProfileUiView) updateFromProfilePayload(update *profileUiViewUpdate) {
 			pv.handleError(err)
 			return
 		}
-		pv.profile.SetFromPaintable(pictureTexture)
-		pv.profile.SetSizeRequest(pictureTexture.Width(), pictureTexture.Height())
+		pv.profile.SetPaintable(pictureTexture)
 		pv.profile.QueueResize()
 	} else {
-		pv.profile.Clear()
+		pv.profile.SetPaintable(nil)
 	}
 	pv.noProfile.SetVisible(!hasPicture)
 	pv.profile.SetVisible(hasPicture)
 }
 
 func (pv *ProfileUiView) getProfilePayload(ctx context.Context, cancel context.CancelFunc, userJID types.JID) {
-	client := pv.parent.GetChatClient()
-	fmt.Println("ProfileUiView.Update: GetUserInfo: ", userJID)
-	users, err := client.GetUserInfo([]types.JID{userJID})
+	client := pv.parent.GetProfilePort()
+	logDebug("ProfileUiView.Update: GetUserInfo: ", userJID)
+	users, err := client.GetUserInfo(ctx, []types.JID{userJID})
 	if err != nil {
 		pv.handleError(err)
 		return
@@ -188,25 +186,25 @@ func (pv *ProfileUiView) getProfilePayload(ctx context.Context, cancel context.C
 		return
 	}
 
-	fmt.Println("ProfileUiView.Update: GetContact: ", userJID)
-	contacts, err := pv.parent.GetContacts()
+	logDebug("ProfileUiView.Update: GetContact: ", userJID)
+	contacts, err := pv.parent.GetContactsPort().GetAllContacts(ctx)
 	if err != nil {
 		pv.handleError(err)
 		return
 	}
 	contact, ok := contacts[userJID]
 	if !ok {
-		contact, err = client.Store.Contacts.GetContact(userJID)
+		contact, err = pv.parent.GetContactsPort().GetContact(ctx, userJID)
 		if err != nil {
 			pv.handleError(err)
 			return
 		}
 	}
-	fmt.Println("ProfileUiView.Update: Contact: ", contact.FullName)
+	logDebug("ProfileUiView.Update: Contact: ", contact.FullName)
 
 	statusText := userInfo.Status
 	if len(userInfo.Status) == 0 {
-		onWhatsAppQuery, err := client.IsOnWhatsApp([]string{userJID.User})
+		onWhatsAppQuery, err := client.IsOnWhatsApp(ctx, []string{userJID.User})
 		if err != nil {
 			pv.handleError(err)
 			return
@@ -233,24 +231,23 @@ func (pv *ProfileUiView) getProfilePayload(ctx context.Context, cancel context.C
 }
 
 func (pv *ProfileUiView) getProfileImageBytes(ctx context.Context, id types.JID) (*[]byte, error) {
-	fmt.Println("ProfileUiView.getProfileImageBytes: id: ", id)
-	client := pv.parent.GetChatClient()
-
-	pictureParams := whatsmeow.GetProfilePictureParams{
+	logDebug("ProfileUiView.getProfileImageBytes: id: ", id)
+	client := pv.parent.GetProfilePort()
+	pictureParams := ports.ProfilePictureParams{
 		Preview:     true,
 		IsCommunity: false,
 	}
-	fmt.Println("ProfileUiView.getProfileImageBytes: GetProfilePictureImage: ", pictureParams)
-	pictureInfo, err := client.GetProfilePictureInfo(id, &pictureParams)
+	logDebug("ProfileUiView.getProfileImageBytes: GetProfilePictureImage: ", pictureParams)
+	pictureInfo, err := client.GetProfilePictureInfo(ctx, id, &pictureParams)
 	if err != nil {
-		if errors.Is(err, whatsmeow.ErrProfilePictureNotSet) {
-			fmt.Println("ProfileUiView.getProfileImageBytes: User has no profile image")
+		if errors.Is(err, ports.ErrProfilePictureNotSet) {
+			logDebug("ProfileUiView.getProfileImageBytes: User has no profile image")
 			return nil, nil
 		}
 		return nil, err
 	}
 
-	fmt.Println("ProfileUiView.getProfileImageBytes: Get profile image: ", pictureInfo.URL)
+	logDebug("ProfileUiView.getProfileImageBytes: Get profile image: ", pictureInfo.URL)
 	pictureReq, err := http.NewRequestWithContext(ctx, http.MethodGet, pictureInfo.URL, nil)
 	if err != nil {
 		return nil, err

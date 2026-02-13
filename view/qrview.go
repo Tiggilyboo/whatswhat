@@ -1,38 +1,39 @@
 package view
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/diamondburned/gotk4/pkg/gdk/v4"
 	"github.com/diamondburned/gotk4/pkg/glib/v2"
 	"github.com/diamondburned/gotk4/pkg/gtk/v4"
 	"github.com/skip2/go-qrcode"
-	"go.mau.fi/whatsmeow"
+	"github.com/tiggilyboo/whatswhat/internal/logging"
+	"github.com/tiggilyboo/whatswhat/internal/ports"
 )
 
 type QrUiView struct {
 	*gtk.ScrolledWindow
 	parent      UiParent
 	view        *gtk.Box
-	qrImage     *gtk.Image
-	qrChan      <-chan whatsmeow.QRChannelItem
+	qrImage     *gtk.Picture
+	qrChan      <-chan ports.QRItem
 	description *gtk.Label
 	refresh     *gtk.Button
 
-	ctx    context.Context
-	cancel context.CancelFunc
+	lifecycle *Lifecycle
 }
 
 func NewQrUiView(parent UiParent) *QrUiView {
-	ctx, cancel := context.WithCancel(context.Background())
 	v := QrUiView{
-		ctx:    ctx,
-		cancel: cancel,
-		parent: parent,
+		lifecycle: NewLifecycle(),
+		parent:    parent,
 	}
-	v.qrImage = gtk.NewImageFromIconName("image-missing-symbolic")
-	v.qrImage.SetIconSize(gtk.IconSizeLarge)
+	v.qrImage = gtk.NewPicture()
+	v.qrImage.SetCanShrink(false)
+	v.qrImage.SetContentFit(gtk.ContentFitContain)
+	v.qrImage.SetSizeRequest(320, 320)
+	v.qrImage.SetHAlign(gtk.AlignCenter)
+	v.qrImage.SetVAlign(gtk.AlignStart)
 	v.view = gtk.NewBox(gtk.OrientationVertical, 5)
 	v.view.Append(v.qrImage)
 
@@ -64,18 +65,18 @@ func (qr *QrUiView) Title() string {
 }
 
 func (m *QrUiView) Done() <-chan struct{} {
-	return m.ctx.Done()
+	return m.lifecycle.Done()
 }
 
 func (m *QrUiView) Close() {
-	if m.ctx.Done() != nil {
-		m.cancel()
-	}
+	m.lifecycle.Close()
 }
 
 func (qr *QrUiView) ShowError(err error) {
-	qr.description.SetLabel(err.Error())
-	qr.refresh.SetVisible(true)
+	qr.parent.GetUIExecutor().Post(func() {
+		qr.description.SetLabel(err.Error())
+		qr.refresh.SetVisible(true)
+	})
 }
 
 func (qr *QrUiView) RefreshQrCode() {
@@ -83,7 +84,7 @@ func (qr *QrUiView) RefreshQrCode() {
 }
 
 func (qr *QrUiView) Update(msg *UiMessage) (Response, error) {
-	client := qr.parent.GetChatClient()
+	client := qr.parent.GetSessionPort()
 	if client == nil {
 		return ResponsePushView, fmt.Errorf("WhatsApp client not initialized")
 	}
@@ -97,11 +98,15 @@ func (qr *QrUiView) Update(msg *UiMessage) (Response, error) {
 
 	var code *string
 	if msg.Payload != nil {
-		codeStr := msg.Payload.(string)
+		codeStr, ok := msg.Payload.(string)
+		if !ok {
+			return ResponsePushView, fmt.Errorf("unexpected QR payload type %T", msg.Payload)
+		}
 		code = &codeStr
 	}
 
 	if code != nil {
+		logInfo("qr event: code")
 
 		// Update the label
 		qr.description.SetLabel("Scan the WhatsApp QR code on your phone to login")
@@ -113,11 +118,10 @@ func (qr *QrUiView) Update(msg *UiMessage) (Response, error) {
 		qr.description.SetLabel("Loading QR code...")
 		qr.refresh.SetVisible(true)
 
-		qr.Close()
-		qr.ctx, qr.cancel = context.WithCancel(context.Background())
+		qr.lifecycle.Reset()
 
 		var err error
-		qr.qrChan, err = client.GetQRChannel(qr.ctx)
+		qr.qrChan, err = qr.parent.GetQRPort().GetQRChannel(qr.lifecycle.Context())
 		if err != nil {
 			return ResponsePushView, err
 		}
@@ -131,37 +135,26 @@ func (qr *QrUiView) Update(msg *UiMessage) (Response, error) {
 		go qr.consumeQrMessages()
 	}
 
-	var imageUi *gtk.Image
 	if code == nil {
-		fmt.Println("Empty code, load icon to show loading...")
-		imageUi = gtk.NewImageFromIconName("image-missing-symbolic")
-		imageUi.SetIconSize(gtk.IconSizeLarge)
+		logDebug("Empty code, load icon to show loading...")
+		qr.qrImage.SetPaintable(nil)
 	} else {
-		fmt.Println("Encoding qrcode bytes...")
+		logDebug("Encoding qrcode bytes...")
 		var qrCodeBytes []byte
 		qrCodeBytes, err := qrcode.Encode(*code, qrcode.Medium, 512)
 		if err != nil {
 			return ResponsePushView, err
 		}
 
-		fmt.Println("Making texture from QR code PNG bytes")
+		logDebug("Making texture from QR code PNG bytes")
 		qrCodeGlibBytes := glib.NewBytes(qrCodeBytes)
 		texture, err := gdk.NewTextureFromBytes(qrCodeGlibBytes)
 		if err != nil {
 			return ResponsePushView, err
 		}
-		fmt.Println("Making image from paintable texture")
-		imageUi = gtk.NewImageFromPaintable(texture)
+		logInfof("qr texture size: %dx%d", texture.Width(), texture.Height())
+		qr.qrImage.SetPaintable(texture)
 	}
-	imageUi.SetVExpand(true)
-	imageUi.SetHExpand(true)
-
-	// Remove existing qrImage
-	qr.view.Remove(qr.qrImage)
-
-	fmt.Println("Setting qrImage in UI")
-	qr.qrImage = imageUi
-	qr.view.Prepend(qr.qrImage)
 	qr.view.SetVisible(true)
 	qr.SetVisible(true)
 	qr.qrImage.SetVisible(true)
@@ -180,34 +173,48 @@ func (qr *QrUiView) success() {
 func (qr *QrUiView) consumeQrMessages() {
 	for {
 		select {
-		case <-qr.ctx.Done():
+		case <-qr.lifecycle.Done():
 			return
 
 		case evt, ok := <-qr.qrChan:
 			if !ok {
 				// channel closed, exit
-				fmt.Println("QR channel closed, exiting")
+				logDebug("QR channel closed, exiting")
 				return
 			}
-			fmt.Println("QR channel received: ", evt)
+			logDebug("QR channel received: ", evt)
 
 			if evt.Error != nil {
-				qr.Update(&UiMessage{
-					Identifier: ErrorView,
-					Payload:    evt.Error,
+				logInfof("qr event error: %v", evt.Error)
+				qr.parent.GetUIExecutor().Post(func() {
+					qr.parent.QueueMessage(ErrorView, evt.Error)
 				})
 				break
 			}
 			switch evt.Event {
 			case "code":
-				qr.Update(&UiMessage{
-					Identifier: QrView,
-					Payload:    evt.Code,
+				logInfo("qr channel event: code")
+				code := evt.Code
+				qr.parent.GetUIExecutor().Post(func() {
+					_, err := qr.Update(&UiMessage{
+						Identifier: QrView,
+						Payload:    code,
+					})
+					if err != nil {
+						qr.parent.QueueMessage(ErrorView, err)
+					}
 				})
 			case "success":
-				qr.success()
+				logInfo("qr channel event: success")
+				qr.parent.GetUIExecutor().Post(qr.success)
+			case "err-client-outdated":
+				logInfo("qr channel event: err-client-outdated")
+				outdated := fmt.Errorf("%s", logging.ClientOutdatedMessage())
+				qr.parent.GetUIExecutor().Post(func() {
+					qr.parent.QueueMessage(ErrorView, outdated)
+				})
 			default:
-				fmt.Println("Login event: ", evt.Event)
+				logDebug("Login event: ", evt.Event)
 			}
 		}
 	}
