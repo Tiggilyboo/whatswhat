@@ -110,7 +110,20 @@ func (a *ClientAdapter) SendText(ctx context.Context, j types.JID, text string) 
 	return sendRes.ID, sendRes.Timestamp, nil
 }
 
-func (a *ClientAdapter) SendHistorySyncRequest(ctx context.Context, chatJID types.JID, info *types.MessageInfo, count int) (types.MessageID, error) {
+func (a *ClientAdapter) RequestHistory(ctx context.Context, chatJID types.JID, count int) (types.MessageID, error) {
+	if a.client.Store.ID == nil {
+		return "", errors.New("device JID unavailable")
+	}
+	info := &types.MessageInfo{
+		MessageSource: types.MessageSource{
+			Chat:     chatJID,
+			Sender:   *a.client.Store.ID,
+			IsGroup:  chatJID.Server == types.GroupServer,
+			IsFromMe: false,
+		},
+		ID:        a.client.GenerateMessageID(),
+		Timestamp: time.Now(),
+	}
 	histReq := a.client.BuildHistorySyncRequest(info, count)
 	extraReq := whatsmeow.SendRequestExtra{Peer: true, ID: info.ID}
 	histRes, err := a.client.SendMessage(ctx, chatJID, histReq, extraReq)
@@ -120,9 +133,7 @@ func (a *ClientAdapter) SendHistorySyncRequest(ctx context.Context, chatJID type
 	return histRes.ID, nil
 }
 
-func (a *ClientAdapter) GenerateMessageID() types.MessageID { return a.client.GenerateMessageID() }
-
-func (a *ClientAdapter) SendAppStateMarkRead(ctx context.Context, chatJID types.JID, lastMessageTimestamp time.Time, read bool) error {
+func (a *ClientAdapter) MarkConversationRead(ctx context.Context, chatJID types.JID, lastMessageTimestamp time.Time, read bool) error {
 	if lastMessageTimestamp.IsZero() {
 		lastMessageTimestamp = time.Now()
 	}

@@ -8,6 +8,7 @@ import (
 	"github.com/tiggilyboo/whatswhat/db"
 	storeadapter "github.com/tiggilyboo/whatswhat/internal/adapters/store"
 	whatsmeowadapter "github.com/tiggilyboo/whatswhat/internal/adapters/whatsmeow"
+	internalapp "github.com/tiggilyboo/whatswhat/internal/app"
 	"github.com/tiggilyboo/whatswhat/internal/logging"
 	"github.com/tiggilyboo/whatswhat/internal/ports"
 	"github.com/tiggilyboo/whatswhat/services"
@@ -55,7 +56,8 @@ type WhatsWhatApp struct {
 	viewChan         chan view.UiMessage
 	ctx              context.Context
 	connected        bool
-	onDemandRequests map[types.JID]chan view.RequestInfo
+	requestRegistry  *internalapp.HistoryRequestRegistry
+	controller       *internalapp.Controller
 	uiExecutor       view.UIExecutor
 
 	ui struct {
@@ -69,12 +71,14 @@ type WhatsWhatApp struct {
 
 func NewWhatsWhatApp(ctx context.Context, app *gtk.Application) (*WhatsWhatApp, error) {
 	ww := WhatsWhatApp{
-		Application:      app,
-		ctx:              ctx,
-		onDemandRequests: make(map[types.JID]chan view.RequestInfo),
-		uiExecutor:       view.NewGLibUIExecutor(),
-		logger:           logging.NewRootLogger("app"),
+		Application:     app,
+		ctx:             ctx,
+		requestRegistry: internalapp.NewHistoryRequestRegistry(),
+		uiExecutor:      view.NewGLibUIExecutor(),
+		logger:          logging.NewRootLogger("app"),
 	}
+	context.AfterFunc(ctx, ww.requestRegistry.Close)
+	ww.controller = internalapp.NewController(ww.conversationRepo)
 
 	notifier, err := services.NewNotificationService(ctx)
 	if err != nil {
@@ -164,10 +168,60 @@ func (ww *WhatsWhatApp) showConnectionError(err error) {
 	ww.QueueMessage(view.ErrorView, err)
 }
 
-func (ww *WhatsWhatApp) handleClientOutdated() {
-	msg := logging.ClientOutdatedMessage()
-	ww.logger.Error().Str("event", "client_outdated").Msg(msg)
+func (ww *WhatsWhatApp) ShowError(err error) {
+	ww.showConnectionError(err)
+}
+
+func (ww *WhatsWhatApp) ShowProtocolError(msg string) {
 	ww.showProtocolError(msg)
+}
+
+func (ww *WhatsWhatApp) NavigateToQR() {
+	ww.QueueMessage(view.QrView, nil)
+}
+
+func (ww *WhatsWhatApp) RefreshChatList() {
+	ww.QueueMessageWithIntent(view.ChatListView, nil, view.ResponseIgnore)
+}
+
+func (ww *WhatsWhatApp) ReplaceWithChatList() {
+	ww.QueueMessageWithIntent(view.ChatListView, nil, view.ResponseReplaceView)
+}
+
+func (ww *WhatsWhatApp) SetReconnectVisible(v bool) {
+	ww.reconnect.SetVisible(v)
+}
+
+func (ww *WhatsWhatApp) SetProfileVisible(v bool) {
+	ww.profile.SetVisible(v)
+}
+
+func (ww *WhatsWhatApp) ClearHistory() {
+	ww.ui.history.Clear()
+}
+
+func (ww *WhatsWhatApp) IsChatListVisible() bool {
+	return ww.ui.history.Peek() == view.ChatListView
+}
+
+func (ww *WhatsWhatApp) IsChatVisibleFor(chatJID types.JID) bool {
+	if ww.ui.history.Peek() != view.ChatView {
+		return false
+	}
+	member := ww.ui.members[view.ChatView]
+	if member == nil {
+		return false
+	}
+	chatView, ok := member.(*view.ChatUiView)
+	if !ok {
+		return false
+	}
+	return chatView.ChatJID().String() == chatJID.String()
+}
+
+func (ww *WhatsWhatApp) handleClientOutdated() {
+	ww.logger.Error().Str("event", "client_outdated").Msg("client outdated")
+	ww.controller.HandleClientOutdated(ww)
 }
 
 func (ww *WhatsWhatApp) handleConnectFailure(evt *events.ConnectFailure) {
@@ -175,18 +229,13 @@ func (ww *WhatsWhatApp) handleConnectFailure(evt *events.ConnectFailure) {
 		return
 	}
 
-	msg := logging.FormatConnectFailure(int(evt.Reason), evt.Reason.String(), evt.Message)
 	ww.logger.Error().
 		Int("reason_code", int(evt.Reason)).
 		Str("reason_text", evt.Reason.String()).
 		Str("message", evt.Message).
 		Msg("connect failure")
 
-	if evt.Reason == events.ConnectFailureClientOutdated {
-		ww.showProtocolError(logging.ClientOutdatedMessage())
-		return
-	}
-	ww.showConnectionError(fmt.Errorf("%s", msg))
+	ww.controller.HandleConnectFailure(evt, ww)
 }
 
 func (ww *WhatsWhatApp) QueueMessageWithIntent(id view.Message, payload interface{}, intent view.Response) {
@@ -292,7 +341,7 @@ func (ww *WhatsWhatApp) GetPushNames() (map[types.JID]string, error) {
 		return nil, fmt.Errorf("Unable to get push names, chatDB not initialized")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(ww.ctx, 2*time.Second)
 	defer cancel()
 	dbPushNames, err := ww.pushNameRepo.Get(ctx, *ww.GetDeviceJID())
 	if err != nil {
@@ -362,18 +411,7 @@ func (ww *WhatsWhatApp) RequestHistory(chatJID types.JID, count int, ctx context
 
 	ww.logger.Debug().Str("chat_jid", chatJID.String()).Int("count", count).Msg("building history request")
 	client := ww.GetMessagingPort()
-	id := client.GenerateMessageID()
-	lastKnownMsgInfo := &types.MessageInfo{
-		MessageSource: types.MessageSource{
-			Chat:     chatJID,
-			Sender:   *ww.GetDeviceJID(),
-			IsGroup:  chatJID.Server == types.GroupServer,
-			IsFromMe: false,
-		},
-		ID:        id,
-		Timestamp: time.Now(),
-	}
-	histRes, err := client.SendHistorySyncRequest(ctx, chatJID, lastKnownMsgInfo, count)
+	histRes, err := client.RequestHistory(ctx, chatJID, count)
 	if err != nil {
 		if ctx.Err() == nil {
 			info := models.OnDemandRequestInfo{
@@ -382,11 +420,7 @@ func (ww *WhatsWhatApp) RequestHistory(chatJID types.JID, count int, ctx context
 			}
 			feedback <- info
 
-			existing := ww.onDemandRequests[chatJID]
-			if existing != nil {
-				// It's not our responsibility to close channels, we just accept them. Whoever creates them also closes them
-				ww.onDemandRequests[chatJID] = nil
-			}
+			ww.requestRegistry.Cancel(chatJID)
 		}
 
 		ww.logger.Error().Err(err).Str("chat_jid", chatJID.String()).Msg("error sending history request")
@@ -396,7 +430,15 @@ func (ww *WhatsWhatApp) RequestHistory(chatJID types.JID, count int, ctx context
 	ww.logger.Info().Any("history_request_response", histRes).Str("chat_jid", chatJID.String()).Msg("sent history request")
 
 	// Don't send success feedback until we've received the response from history sync!
-	ww.onDemandRequests[chatJID] = feedback
+	ww.requestRegistry.Register(chatJID, func(info internalapp.RequestInfo) {
+		if info == nil {
+			return
+		}
+		select {
+		case feedback <- info:
+		default:
+		}
+	})
 }
 
 func (ww *WhatsWhatApp) subscribeUiView(ident view.Message, ui view.UiView) {
@@ -422,7 +464,7 @@ func (ww *WhatsWhatApp) waitViewDone(v view.UiView) {
 	}
 	// Signal shutdown before waiting so Done can actually complete.
 	v.Close()
-	waitTimeout, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	waitTimeout, cancel := context.WithTimeout(ww.ctx, 3*time.Second)
 	defer cancel()
 
 ready:
@@ -501,49 +543,25 @@ func (ww *WhatsWhatApp) consumeMessages() {
 					ww.QueueMessage(view.ErrorView, err)
 					return
 				}
-				switch response {
-				case view.ResponseIgnore:
-					// Don't do anything with view stack
-					ww.updateCurrentUiView(msg.Identifier, member, false, false, false)
-
-				case view.ResponseBackView:
-					last := ww.ui.history.Pop()
-					current := ww.ui.history.Peek()
-					if current == view.Undefined {
-						current = view.ChatListView
-					}
-					member = ww.getUiView(current)
-					ww.updateCurrentUiView(current, member, true, false, true)
-					// Back navigation restores previously mounted view instances.
-					// Only force-refresh views that are expected to rebuild from session state.
-					if current == view.ChatListView {
-						ww.QueueMessageWithIntent(current, nil, view.ResponseIgnore)
-					}
-					if current == view.QrView {
-						// Re-entering login view should always re-bootstrap QR subscription/connect flow.
-						ww.QueueMessage(view.QrView, nil)
-					}
-
-					ww.logger.Debug().Any("from", last).Any("to", current).Int("remaining", ww.ui.history.Len()).Msg("went back in view history")
-
-				case view.ResponseReplaceView:
-					last := ww.ui.history.Pop()
-					member = ww.getUiView(msg.Identifier)
-					ww.updateCurrentUiView(msg.Identifier, member, true, true, true)
-					ww.logger.Debug().Any("from", last).Any("to", msg.Identifier).Msg("replaced view")
-
-				case view.ResponsePushView:
-					if ww.ui.history.Len() == 0 || ww.ui.history.Peek() != msg.Identifier {
-						member = ww.getUiView(msg.Identifier)
-						ww.updateCurrentUiView(msg.Identifier, member, true, true, true)
-					} else {
-						// Same-view refresh (e.g. QR code event updates) should not close the active view.
-						ww.updateCurrentUiView(msg.Identifier, member, true, false, false)
-					}
-
-				case view.ResponseOverlay:
-					member = ww.getUiView(msg.Identifier)
-					ww.updateOverlayUiView(msg.Identifier, member, true)
+				decision := internalapp.DecideNavigation(response, msg.Identifier, ww.ui.history)
+				if decision.UpdateOverlay {
+					member = ww.getUiView(decision.TargetView)
+					ww.updateOverlayUiView(decision.TargetView, member, decision.WaitDone)
+					return
+				}
+				member = ww.getUiView(decision.TargetView)
+				ww.updateCurrentUiView(decision.TargetView, member, decision.ChangeVisibleChild, decision.PushHistory, decision.WaitDone)
+				if decision.RefreshChatList {
+					ww.QueueMessageWithIntent(decision.TargetView, nil, view.ResponseIgnore)
+				}
+				if decision.RestartQR {
+					ww.QueueMessage(view.QrView, nil)
+				}
+				if response == view.ResponseBackView {
+					ww.logger.Debug().Any("from", decision.LastView).Any("to", decision.TargetView).Int("remaining", ww.ui.history.Len()).Msg("went back in view history")
+				}
+				if response == view.ResponseReplaceView {
+					ww.logger.Debug().Any("from", decision.LastView).Any("to", decision.TargetView).Msg("replaced view")
 				}
 			})
 		}
@@ -551,34 +569,28 @@ func (ww *WhatsWhatApp) consumeMessages() {
 }
 
 func (ww *WhatsWhatApp) handleConnectedState(connected bool) {
-	ww.connected = connected
-	ww.reconnect.SetVisible(!connected)
 	ww.logger.Info().Bool("connected", connected).Msg("connection state changed")
-
-	if ww.client.IsLoggedIn() {
-		ctx, cancel := context.WithTimeout(ww.ctx, 3*time.Second)
-		defer cancel()
-		contacts, err := ww.clientPort.GetAllContacts(ctx)
-		if err != nil {
-			ww.QueueMessage(view.ErrorView, err)
-			return
-		}
-		ww.logger.Info().Int("count", len(contacts)).Msg("loaded contacts")
-		ww.contacts = contacts
-		ww.pushNames, err = ww.GetPushNames()
-		if err != nil {
-			ww.logger.Warn().Err(err).Msg("unable to load push names for contacts")
-			ww.pushNames = make(map[types.JID]string)
-		}
-		ww.logger.Info().Int("count", len(ww.pushNames)).Msg("loaded push names")
-
-		ww.profile.SetVisible(true)
-	} else {
-		// Disconnected, clear contacts and pushName cache
-		ww.pushNames = nil
-		ww.contacts = nil
-		ww.profile.SetVisible(false)
+	state := &internalapp.SessionState{
+		Connected: ww.connected,
+		Contacts:  ww.contacts,
+		PushNames: ww.pushNames,
 	}
+	err := ww.controller.HandleConnectedState(ww.ctx, connected, ww.client.IsLoggedIn(), state, ww,
+		func(ctx context.Context) (map[types.JID]types.ContactInfo, error) {
+			return ww.clientPort.GetAllContacts(ctx)
+		},
+		func(context.Context) (map[types.JID]string, error) {
+			return ww.GetPushNames()
+		},
+	)
+	if err != nil {
+		ww.QueueMessage(view.ErrorView, err)
+		return
+	}
+	ww.connected = state.Connected
+	ww.contacts = state.Contacts
+	ww.pushNames = state.PushNames
+	ww.logger.Info().Int("contacts", len(ww.contacts)).Int("push_names", len(ww.pushNames)).Msg("session state updated")
 }
 
 func (ww *WhatsWhatApp) queueMessageNotification(evt *events.Message) {
@@ -604,7 +616,7 @@ func (ww *WhatsWhatApp) queueMessageNotification(evt *events.Message) {
 	title := msgModel.PushName
 	if evt.Info.Chat.Server == types.GroupServer {
 		// TODO: Cache names?
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(ww.ctx, time.Second)
 		defer cancel()
 		conversation, err := ww.chatDB.Conversation.Get(ctx, *ww.GetDeviceJID(), evt.Info.Chat)
 		if err == nil {
@@ -661,64 +673,23 @@ func (ww *WhatsWhatApp) handleMessage(evt *events.Message) {
 	if !models.MessageEventShouldBeParsed(evt) {
 		return
 	}
-
-	deviceJID := ww.client.Store.ID
-	existingChat, err := ww.chatDB.Conversation.Get(ww.ctx, *deviceJID, evt.Info.Chat)
+	deviceJID := ww.GetDeviceJID()
+	if deviceJID == nil {
+		ww.QueueMessage(view.ErrorView, fmt.Errorf("device JID unavailable"))
+		return
+	}
+	err := internalapp.HandleMessageEvent(ww.ctx, evt, internalapp.MessageHandlerDeps{
+		DeviceJID:        *deviceJID,
+		ConversationRepo: ww.conversationRepo,
+		MessageRepo:      ww.messageRepo,
+		IsChatVisibleFor: ww.IsChatVisibleFor,
+		QueueNotification: func(evt *events.Message) {
+			ww.queueMessageNotification(evt)
+		},
+	})
 	if err != nil {
-		ww.QueueMessage(view.ErrorView, fmt.Errorf("No existing chat: %s", err.Error()))
-		return
-	}
-	// Create a new conversation for this message
-	if existingChat == nil {
-		newConversation := db.Conversation{
-			DeviceJID: *deviceJID,
-			ChatJID:   evt.Info.Chat,
-			Name:      evt.Info.PushName,
-		}
-		existingChat = &newConversation
-	}
-
-	// Update the last message time to latest received event
-	existingChat.LastMessageTimestamp = evt.Info.Timestamp
-
-	// Notification to dbus if chat is not open
-	if !evt.Info.IsFromMe {
-		sendNotification := true
-		if chatView, inChat := ww.ui.current.(*view.ChatUiView); inChat {
-			if chatView.ChatJID() == evt.Info.Chat {
-				sendNotification = false
-			}
-		}
-		if sendNotification {
-			go ww.queueMessageNotification(evt)
-		}
-	}
-
-	if err := ww.chatDB.Conversation.Put(ww.ctx, *deviceJID, existingChat); err != nil {
-		ww.QueueMessage(view.ErrorView, fmt.Errorf("Unable to Put conversation for new message: %s", err.Error()))
-		return
-	}
-
-	message, err := wwdb.NewMessageFromEvent(*deviceJID, evt)
-	if err != nil {
-		ww.QueueMessage(view.ErrorView, fmt.Errorf("Unable to make new db message: %s", err.Error()))
-		return
-	}
-
-	messages := []*wwdb.Message{message}
-	if err := messages[0].SaveMessageData(); err != nil {
 		ww.QueueMessage(view.ErrorView, err)
-		return
 	}
-	if err := ww.chatDB.Message.Put(ww.ctx, *deviceJID, evt.Info.Chat, messages); err != nil {
-		ww.QueueMessage(view.ErrorView, err)
-		return
-	}
-	if err := ww.chatDB.Conversation.UpdateLastMessageTimestamp(ww.ctx, *deviceJID, evt.Info.Chat); err != nil {
-		ww.QueueMessage(view.ErrorView, err)
-		return
-	}
-
 }
 
 func (ww *WhatsWhatApp) waitReconnect(ctx context.Context, cancel context.CancelFunc) {
@@ -739,53 +710,24 @@ func (ww *WhatsWhatApp) waitReconnect(ctx context.Context, cancel context.Cancel
 
 func (ww *WhatsWhatApp) handleLoggedOut(evt *events.LoggedOut) {
 	ww.logger.Warn().Str("reason", evt.Reason.String()).Bool("is_logged_out", evt.Reason.IsLoggedOut()).Msg("logged out event")
-
-	ww.ui.history.Clear()
 	ww.handleConnectedState(false)
-	ww.profile.SetVisible(false)
-
-	// Delete session data?
-	if evt.Reason.IsLoggedOut() {
-		ww.reconnect.SetVisible(false)
-		ww.QueueMessage(view.QrView, nil)
+	ww.controller.HandleLoggedOut(evt, ww)
+	if evt != nil && evt.Reason.IsLoggedOut() {
 		go ww.ClearChatDatabase()
-	} else {
-		ww.reconnect.SetVisible(true)
 	}
 }
 
 func (ww *WhatsWhatApp) handleDeleteChat(evt *events.DeleteChat) {
 	ww.logger.Info().Str("chat_jid", evt.JID.String()).Any("action", evt.Action).Msg("delete chat event")
-
-	if !ww.connected {
-		return
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ww.ctx)
 	defer cancel()
-
-	err := ww.chatDB.Conversation.Delete(ctx, *ww.GetDeviceJID(), evt.JID)
-	if err != nil {
+	if err := ww.controller.HandleDeleteChat(ctx, evt, ww.connected, ww.GetDeviceJID(), ww, ww); err != nil {
 		ww.QueueMessage(view.ErrorView, fmt.Errorf("Unable to delete chat: %s", err.Error()))
-		return
-	}
-
-	currentView := ww.ui.history.Peek()
-	if currentView == view.ChatListView {
-		ww.logger.Debug().Msg("updating chat list view after chat deletion")
-		ww.QueueMessageWithIntent(view.ChatListView, nil, view.ResponseIgnore)
-	} else if currentView == view.ChatView {
-		member := ww.ui.members[currentView]
-		chatView := member.(*view.ChatUiView)
-		if evt.JID.String() == chatView.ChatJID().String() {
-			ww.logger.Debug().Msg("leaving chat view after chat deletion")
-			ww.QueueMessageWithIntent(view.ChatListView, nil, view.ResponseReplaceView)
-		}
 	}
 }
 
 func (ww *WhatsWhatApp) ClearChatDatabase() {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(ww.ctx, 3*time.Second)
 	defer cancel()
 
 	deviceJID := ww.GetDeviceJID()
@@ -812,174 +754,43 @@ func (ww *WhatsWhatApp) handleHistorySync(evt *events.HistorySync) {
 	}
 	ww.QueueMessage(view.LoadingView, "Loading history...")
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(ww.ctx)
 	context.AfterFunc(ctx, func() {
 		ww.QueueMessageWithIntent(view.ChatListView, nil, view.ResponseReplaceView)
 	})
 	defer cancel()
 
-	isOnDemand := *evt.Data.SyncType.Enum() == waHistorySync.HistorySync_ON_DEMAND
-	failedToSaveConversations := 0
-	failedToSaveMessages := 0
-	addedMessages := 0
-
 	deviceID := ww.client.Store.ID
-	pushNameArr := make([]*db.PushName, len(evt.Data.Pushnames))
-	pnCount := 0
-	for _, pn := range evt.Data.Pushnames {
-		if pn == nil || pn.ID == nil || pn.Pushname == nil {
-			continue
-		}
-		pnID, err := types.ParseJID(pn.GetID())
-		if err != nil {
-			ww.logger.Warn().Err(err).Any("pushname", pn).Msg("unable to parse pushname")
-			continue
-		}
-		dbPn := db.PushName{
-			JID:  pnID,
-			Name: *pn.Pushname,
-		}
-		ww.pushNames[pnID] = dbPn.Name
-		pushNameArr[pnCount] = &dbPn
-		pnCount++
-	}
-	if pnCount > 0 {
-		err := ww.chatDB.PushName.Put(ctx, *deviceID, pushNameArr)
-		if err != nil {
-			ww.QueueMessage(view.ErrorView, fmt.Errorf("Unable to update pushnames: %s", err.Error()))
-			return
-		}
-	}
-
-	for _, convo := range evt.Data.Conversations {
-		if convo == nil {
-			continue
-		}
-
-		chatJID, err := types.ParseJID(convo.GetID())
-		if err != nil {
-			ww.QueueMessage(view.ErrorView, fmt.Errorf("Unable to parse conversation JID: %s", err.Error()))
-			return
-		}
-
-		var maxTime time.Time
-		var minTime time.Time
-		messages := make([]*wwdb.Message, len(convo.GetMessages()))
-		count := 0
-		for _, rawMsg := range convo.GetMessages() {
-			msgEvt, err := ww.client.ParseWebMessage(chatJID, rawMsg.GetMessage())
-			if err != nil {
-				ww.logger.Warn().Err(err).Str("chat_jid", chatJID.String()).Msg("dropping historical message due to parse error")
-				continue
-			}
-			if maxTime.IsZero() || msgEvt.Info.Timestamp.After(maxTime) {
-				maxTime = msgEvt.Info.Timestamp
-			}
-			if minTime.IsZero() || msgEvt.Info.Timestamp.Before(minTime) {
-				minTime = msgEvt.Info.Timestamp
-			}
-			if msgEvt.Message == nil {
-				msgEvt.UnwrapRaw()
-			}
-			message, err := wwdb.NewMessageFromEvent(*deviceID, msgEvt)
-			if err != nil {
-				ww.logger.Warn().Err(err).Str("chat_jid", chatJID.String()).Msg("dropping historical message")
-				continue
-			}
-			if err = message.SaveMessageData(); err != nil {
-				ww.logger.Warn().Err(err).Str("chat_jid", chatJID.String()).Msg("dropping historical message due to serialize error")
-				continue
-			}
-
-			messages[count] = message
-			count++
-		}
-		messages = messages[:count]
-
-		if isOnDemand {
-			requestInfo := ww.onDemandRequests[chatJID]
-			if requestInfo != nil {
-				requestInfo <- models.OnDemandRequestInfo{
-					ChatJID: chatJID,
-					MinTime: minTime,
-				}
-			}
-		}
-
-		// Update the last message time
-		var convoLastMsgTime time.Time
-		if convo.LastMsgTimestamp == nil || *convo.LastMsgTimestamp == 0 {
-			convoLastMsgTime = time.Time{}
-		} else {
-			convoLastMsgTime = time.Unix(int64(*convo.LastMsgTimestamp), 0)
-		}
-		if maxTime.After(convoLastMsgTime) {
-			convoLastMsgTime = maxTime
-		}
-		lastMsgUnixTs := uint64(convoLastMsgTime.Unix())
-		convo.LastMsgTimestamp = &lastMsgUnixTs
-
-		if len(messages) > 0 {
-			fallbackChatName := chatJID.User
-			fallbackPushName, ok := ww.pushNames[chatJID]
-			if ok {
-				fallbackChatName = fallbackPushName
-			}
-
-			dbConvo := wwdb.NewConversation(*deviceID, chatJID, fallbackChatName, convo)
-			if err := ww.chatDB.Conversation.Put(ctx, *deviceID, dbConvo); err != nil {
-				failedToSaveConversations += 1
-				ww.logger.Error().Err(err).Str("chat_jid", chatJID.String()).Msg("unable to save conversation metadata")
-				continue
-			}
-			if err := ww.chatDB.Message.Put(ctx, *deviceID, chatJID, messages); err != nil {
-				failedToSaveMessages += len(messages)
-				ww.logger.Error().Err(err).Str("chat_jid", chatJID.String()).Int("count", len(messages)).Msg("unable to save messages")
-				continue
-			} else {
-				addedMessages += len(messages)
-
-				if err := ww.chatDB.Conversation.UpdateLastMessageTimestamp(ctx, *deviceID, dbConvo.ChatJID); err != nil {
-					failedToSaveConversations += 1
-					ww.logger.Error().Err(err).Str("chat_jid", chatJID.String()).Msg("unable to update conversation last message timestamp")
-					continue
-				}
-			}
-		}
-
-		// Received some unread messages, send notifications
-		if len(messages) > 0 && convo.GetUnreadCount() > 0 {
-			go ww.queueUnreadChatNotification(convo)
-		}
-	}
-
-	if failedToSaveConversations > 0 || failedToSaveMessages > 0 {
-		ww.QueueMessage(view.ErrorView, fmt.Errorf("Failed to save %v conversations and %v messages", failedToSaveConversations, failedToSaveMessages))
+	if deviceID == nil {
+		ww.QueueMessage(view.ErrorView, fmt.Errorf("unable to handle history sync, device JID unavailable"))
 		return
-	} else {
-		ww.logger.Info().Int("added_messages", addedMessages).Msg("history sync completed")
 	}
+	if ww.pushNames == nil {
+		ww.pushNames = make(map[types.JID]string)
+	}
+
+	addedMessages, err := internalapp.ProcessHistorySync(ctx, evt, internalapp.HistorySyncDeps{
+		DeviceJID:        *deviceID,
+		PushNames:        ww.pushNames,
+		ParseWebMessage:  ww.client.ParseWebMessage,
+		ConversationRepo: ww.conversationRepo,
+		MessageRepo:      ww.messageRepo,
+		PushNameRepo:     ww.pushNameRepo,
+		RequestRegistry:  ww.requestRegistry,
+		QueueUnreadNotification: func(convo *waHistorySync.Conversation) {
+			ww.queueUnreadChatNotification(convo)
+		},
+	})
+	if err != nil {
+		ww.QueueMessage(view.ErrorView, err)
+		return
+	}
+	ww.logger.Info().Int("added_messages", addedMessages).Msg("history sync completed")
 }
 
 func (ww *WhatsWhatApp) handleContactEvent(evt *events.Contact) {
 	ww.logger.Debug().Any("event", evt).Msg("contact event")
-	if evt.Action == nil {
-		return
-	}
-
-	if ww.contacts == nil {
-		ww.contacts = make(map[types.JID]types.ContactInfo)
-	}
-
-	contact := ww.contacts[evt.JID]
-	ww.logger.Debug().Str("jid", evt.JID.String()).Msg("updating contact")
-	if evt.Action.FirstName != nil {
-		contact.FirstName = evt.Action.GetFirstName()
-	}
-	if evt.Action.FullName != nil {
-		contact.FullName = evt.Action.GetFullName()
-	}
-	ww.contacts[evt.JID] = contact
+	ww.contacts = ww.controller.HandleContactEvent(evt, ww.contacts)
 }
 
 func (ww *WhatsWhatApp) handleCommonEvents(evt interface{}) {
@@ -1037,6 +848,7 @@ func (ww *WhatsWhatApp) Initialize(ctx context.Context) error {
 	ww.conversationRepo = storeadapter.NewConversationRepo(chatDb)
 	ww.messageRepo = storeadapter.NewMessageRepo(chatDb)
 	ww.pushNameRepo = storeadapter.NewPushNameRepo(chatDb)
+	ww.controller = internalapp.NewController(ww.conversationRepo)
 
 	ww.logInfo("upgrading chat database")
 	if err := chatDb.Upgrade(ctx); err != nil {

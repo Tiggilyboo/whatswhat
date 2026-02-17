@@ -1,8 +1,11 @@
 package main
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/tiggilyboo/whatswhat/internal/logging"
+	"github.com/tiggilyboo/whatswhat/view"
 	waSyncAction "go.mau.fi/whatsmeow/proto/waSyncAction"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
@@ -36,5 +39,89 @@ func TestHandleCommonEventsDispatchesContactUpdates(t *testing.T) {
 	}
 	if updated.FullName != fullName {
 		t.Fatalf("expected full name %q, got %q", fullName, updated.FullName)
+	}
+}
+
+func TestHandleCommonEventsClientOutdatedQueuesErrorView(t *testing.T) {
+	app := &WhatsWhatApp{
+		viewChan: make(chan view.UiMessage, 1),
+	}
+
+	app.handleCommonEvents(&events.ClientOutdated{})
+
+	select {
+	case msg := <-app.viewChan:
+		if msg.Identifier != view.ErrorView {
+			t.Fatalf("expected %v, got %v", view.ErrorView, msg.Identifier)
+		}
+
+		err, ok := msg.Payload.(error)
+		if !ok {
+			t.Fatalf("expected error payload, got %T", msg.Payload)
+		}
+		if err.Error() != logging.ClientOutdatedMessage() {
+			t.Fatalf("expected %q, got %q", logging.ClientOutdatedMessage(), err.Error())
+		}
+	default:
+		t.Fatal("expected queued UI message")
+	}
+}
+
+func TestHandleCommonEventsConnectFailureQueuesFormattedError(t *testing.T) {
+	app := &WhatsWhatApp{
+		viewChan: make(chan view.UiMessage, 1),
+	}
+
+	event := &events.ConnectFailure{
+		Reason:  events.ConnectFailureUnknownLogout,
+		Message: "backend unavailable",
+	}
+	app.handleCommonEvents(event)
+
+	select {
+	case msg := <-app.viewChan:
+		if msg.Identifier != view.ErrorView {
+			t.Fatalf("expected %v, got %v", view.ErrorView, msg.Identifier)
+		}
+
+		err, ok := msg.Payload.(error)
+		if !ok {
+			t.Fatalf("expected error payload, got %T", msg.Payload)
+		}
+
+		want := logging.FormatConnectFailure(int(event.Reason), event.Reason.String(), event.Message)
+		if err.Error() != want {
+			t.Fatalf("expected %q, got %q", want, err.Error())
+		}
+	default:
+		t.Fatal("expected queued UI message")
+	}
+}
+
+func TestHandleCommonEventsConnectFailureClientOutdatedUsesProtocolCopy(t *testing.T) {
+	app := &WhatsWhatApp{
+		viewChan: make(chan view.UiMessage, 1),
+	}
+
+	app.handleCommonEvents(&events.ConnectFailure{
+		Reason:  events.ConnectFailureClientOutdated,
+		Message: "405",
+	})
+
+	select {
+	case msg := <-app.viewChan:
+		if msg.Identifier != view.ErrorView {
+			t.Fatalf("expected %v, got %v", view.ErrorView, msg.Identifier)
+		}
+
+		err, ok := msg.Payload.(error)
+		if !ok {
+			t.Fatalf("expected error payload, got %T", msg.Payload)
+		}
+		if !strings.Contains(err.Error(), logging.ClientOutdatedMessage()) {
+			t.Fatalf("expected outdated message %q in %q", logging.ClientOutdatedMessage(), err.Error())
+		}
+	default:
+		t.Fatal("expected queued UI message")
 	}
 }

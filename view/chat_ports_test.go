@@ -26,11 +26,10 @@ func (f *fakeMessagingPort) SendText(_ context.Context, _ types.JID, _ string) (
 	}
 	return f.sendTextID, f.sendTextTS, nil
 }
-func (f *fakeMessagingPort) SendHistorySyncRequest(context.Context, types.JID, *types.MessageInfo, int) (types.MessageID, error) {
+func (f *fakeMessagingPort) RequestHistory(context.Context, types.JID, int) (types.MessageID, error) {
 	return "", nil
 }
-func (f *fakeMessagingPort) GenerateMessageID() types.MessageID { return "generated" }
-func (f *fakeMessagingPort) SendAppStateMarkRead(context.Context, types.JID, time.Time, bool) error {
+func (f *fakeMessagingPort) MarkConversationRead(context.Context, types.JID, time.Time, bool) error {
 	return nil
 }
 

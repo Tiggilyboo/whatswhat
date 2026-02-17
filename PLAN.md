@@ -54,7 +54,7 @@ Non-goals:
 ### Additional findings to account for during refactor
 - Current `Makefile` already defines `unit`, `race`, and `ui` targets; plan should align with these.
 - Logging is mostly `fmt.Printf`/`fmt.Println` in runtime paths across app/view/db/services; noisy and hard to assert in tests.
-- Current tree has ~149 direct `fmt.Print*` call sites across `whatswhat.go`, `view/*`, `db/*`, and `services/*`, confirming Step 1 is broad and should be done incrementally.
+- Current tree previously had ~149 direct `fmt.Print*` call sites across `whatswhat.go`, `view/*`, `db/*`, and `services/*`; this logging migration is now complete.
 - DB path is hardcoded (`file:whatswhat.db?_foreign_keys=on` in `Initialize`), limiting isolated integration scenarios.
 - There is a known TODO in history request path related to participant hash warnings/blank message side effect (`whatswhat.go`).
 - Connection/protocol error surfacing is partially implemented but incomplete:
@@ -108,7 +108,7 @@ Minimum split needed from current call sites:
 Current status (2026-02-13):
 - foundational port split is in place and in active use (`SessionPort`, `MessagingPort`, `ContactsPort`, `ProfilePort`, `QRPort`);
 - concrete leakage via `*whatsmeow.Client` and `*db.Database` has been removed from `UiParent`;
-- remaining refinement is to make messaging APIs fully use-case-shaped (see Step 2 additions below), especially around history request and app-state/read semantics.
+- remaining refinement is to make messaging APIs fully use-case-shaped (see Step 1 additions below), especially around history request and app-state/read semantics.
 
 ### 2) Persistence ports
 Do not expose `*db.Database` in `UiParent`.
@@ -128,10 +128,11 @@ Minimum repositories based on actual usage:
 - `HTTPDoer` (or profile image fetcher interface) for profile image download tests
 
 ## Step-by-Step Execution Plan
-- Status snapshot (2026-02-13):
+- Status snapshot (2026-02-17):
   - Step 0: partially complete (dependency/context API migration complete; manual login smoke still pending).
-  - Step 1: complete (1a-1d finished and verified).
-  - Next active step: Step 2 (controller extraction from `whatswhat.go`).
+  - Logging/error-surfacing step (formerly Step 1): complete and removed from active plan sequencing.
+  - Step 1: complete (controller extraction from `whatswhat.go` + request registry synchronization + navigation coordinator split).
+  - Next active step: Step 2 (extract chat domain state from `view/chat.go`).
 
 ## Step 0: Dependency and Protocol Baseline Update (`go.mod` / `go.sum`)
 
@@ -166,122 +167,7 @@ Minimum repositories based on actual usage:
 - `events.ConnectFailure` and `events.ClientOutdated` are now handled programmatically in app event routing.
 - Remaining gap for full Step 0 closeout: manual startup/login smoke check to verify runtime protocol behavior end-to-end.
 
-## Step 1: Project-Wide Logging Infrastructure and Error Surfacing
-
-### Scope
-- Replace ad-hoc `fmt.Printf`/`fmt.Println` with structured logging across all packages.
-- Ensure critical runtime failures (especially auth/connect/protocol errors) are surfaced in the UI, not just terminal output.
-
-### Concrete tasks
-1. Introduce a shared logger abstraction package (for example `internal/logging`) with:
-   - structured logger initialization
-   - context/component fields
-   - test logger/fake logger support
-2. Inject logger into:
-   - app shell/controller (`whatswhat.go`)
-   - views (`view/*`)
-   - services (`services/*`)
-   - database layer (`db/*`) where operational errors are currently printed.
-3. Replace direct print calls with leveled logs:
-   - debug/info for expected lifecycle transitions
-   - warn/error for recoverable failures
-   - error + UI message for user-impacting failures (e.g. `ClientOutdated`, `ConnectFailure`, persistent disconnects).
-4. Add explicit UI error routing for connection/protocol failures:
-   - map connection events to user-facing messages
-   - keep message wording actionable (e.g. “Client outdated: update dependencies/build”).
-5. Add tests for:
-   - log-producing paths in key handlers
-   - UI error emission on connection failure events.
-
-### API delta findings after `whatsmeow` upgrade (investigation notes)
-- Verified against `go.mau.fi/whatsmeow@v0.0.0-20260211193157-7b33f6289f98`: several frequently used APIs now require explicit `context.Context` and no longer accept context-less calls.
-- Compile breaks already observed in current tree confirm these call-shape changes:
-  - `Store.Contacts.GetContact(ctx, jid)` (was `GetContact(jid)`)
-  - `Store.Contacts.GetAllContacts(ctx)` (was `GetAllContacts()`)
-  - `Client.GetUserInfo(ctx, jids)` (was `GetUserInfo(jids)`)
-  - `Client.IsOnWhatsApp(ctx, phones)` (was `IsOnWhatsApp(phones)`)
-  - `Client.GetProfilePictureInfo(ctx, jid, params)` (was without `ctx`)
-  - `Client.Download(ctx, downloadable)` (was without `ctx`)
-  - `Client.GetGroupInfo(ctx, jid)` / `Client.GetNewsletterInfo(ctx, jid)` (were without `ctx`)
-  - `Client.SendAppState(ctx, patch)` (was without `ctx`)
-  - `sqlstore.Container.Upgrade(ctx)` and `sqlstore.Container.GetFirstDevice(ctx)` (were without `ctx`).
-- Migration requirement for this project:
-  - update backend port contracts to carry `ctx` for all network/store operations (do not hide `context.Background()` inside adapters except as a temporary bridge while refactoring);
-  - thread lifecycle/view cancellation contexts through `Chat`, `ChatList`, `Profile`, and app handlers so long-running requests can be canceled on navigation/dispose;
-  - standardize timeout policy per operation (`GetUserInfo`, media download, profile picture fetch, group/newsletter lookups, app-state writes) and log timeout/cancel explicitly.
-  - temporary state after compile-unblock patch: adapter currently uses `context.Background()` for legacy port methods; this must be removed once port signatures are made context-aware.
-- Error/event surfacing relevant to Step 1 logging/UI:
-  - `events.ClientOutdated` remains a first-class event and should map to actionable UI text;
-  - `events.ConnectFailure` now carries `Reason` + `Message` and should be logged with structured fields (`reason_code`, `reason_text`, `message`);
-  - QR flow exposes `QRChannelClientOutdated` (`Event: "err-client-outdated"`) and should route to the same user-facing outdated-client path.
-- Logger compatibility findings (local module source verified):
-  - `whatsmeow` uses `waLog.Logger` (`Warnf/Errorf/Infof/Debugf/Sub`), so app logger package should provide an adapter rather than duplicate logging stacks.
-  - DB layer already supports `dbutil.ZeroLogger(zerolog.Logger)`, so choosing `zerolog` as the internal backend minimizes migration risk and code churn.
-- Short-term compile unblock order (before broader architecture extraction):
-  1. patch `internal/adapters/whatsmeow/client.go` call signatures to satisfy new upstream APIs;
-  2. update `db/db_test.go` to call `container.Upgrade(context.Background())`;
-  3. then re-run full build to expose remaining non-signature migration issues.
-
-### Pre-Step-1 decisions to lock before coding
-1. Confirm logging backend strategy:
-   - decision: keep `zerolog` as the implementation backend;
-   - decision: add `internal/logging` facade + adapters for `waLog.Logger` and `dbutil.DatabaseLogger`.
-2. Confirm log format policy per environment:
-   - decision: JSON in normal runtime output;
-   - decision: optional console/text formatter for local debug if desired.
-3. Confirm redaction policy:
-   - decision: never log raw message payload bytes/media buffers;
-   - decision: avoid message text/body at info level unless explicitly needed for debugging.
-4. Confirm connection/protocol UI copy and severity mapping:
-   - decision: `ClientOutdated` / `ConnectFailure(405)` => actionable update/build guidance in `ErrorView`;
-   - decision: non-fatal disconnects => warning banner/status/reconnect affordance rather than blocking view switch.
-5. Confirm migration strategy:
-   - decision: staged PRs, not one-shot replacement.
-   - phase 1 (Step 1a): app/event handlers + connection/protocol error paths in `whatswhat.go`.
-   - phase 2 (Step 1b): remaining runtime paths in `view/*`.
-   - phase 3 (Step 1c): runtime paths in `db/*` and `services/*`.
-   - phase 4 (Step 1d): residual cleanup (including test-only debug prints).
-6. Confirm DB query tracing policy:
-   - decision: query-level trace logging stays opt-in only.
-   - decision: default runtime level remains `INFO`; SQL trace enabled explicitly via environment flag (for example `WW_LOG_SQL_TRACE=1`).
-7. Confirm notification callback logging policy:
-   - decision: notification action/closed callbacks in `services/notification.go` log at `debug`.
-   - decision: notification send/dispatch failures log at `error` with structured fields.
-
-### Files likely touched
-- new `internal/logging/*`
-- `whatswhat.go`
-- `view/*.go`
-- `services/*.go`
-- `db/*.go`
-
-### Exit criteria
-- No production path relies on plain `fmt.Print*` for operational logging.
-- Critical connection/protocol failures are visible in UI error view.
-- Logging output is structured and can be filtered by component/severity.
-
-### Completion validation (2026-02-13)
-- Completed phases:
-  - 1a: app/event handlers in `whatswhat.go`.
-  - 1b: view-layer logging migration and QR outdated routing.
-  - 1c: db/services logging migration with SQL tracing opt-in.
-  - 1d: residual operational logging cleanup in `whatswhat.go`.
-- Implemented shared logger infrastructure and adapters:
-  - `internal/logging/logging.go` (`zerolog` root/config + `waLog.Logger` adapter + message helpers).
-  - package-scoped log helpers in `view/*`, `view/models/*`, `db/*`, and `services/*`.
-- Connection/protocol UI error surfacing now explicit:
-  - app routes `*events.ClientOutdated` and `*events.ConnectFailure`.
-  - QR flow maps `"err-client-outdated"` to actionable `ErrorView` message.
-- Notification logging policy is aligned:
-  - callback/action-close logs at `debug`.
-  - send failures log at `error` with structured context.
-- DB trace logging policy is aligned:
-  - query-level logs are gated by `WW_LOG_SQL_TRACE=1`.
-- Verification:
-  - `go test ./... -count=1 -timeout=4m` passes (with expected GTK/sqlite cgo warnings).
-  - runtime `fmt.Print*` calls in production paths removed; only commented debug lines remain in `db/message.go`.
-
-## Step 2: Extract App Controller from `whatswhat.go`
+## Step 1: Extract App Controller from `whatswhat.go`
 
 ### Scope
 Split `WhatsWhatApp` into:
@@ -311,7 +197,7 @@ Split `WhatsWhatApp` into:
   - on-demand request registry
   - notification dispatch policy
 - Controller outputs explicit commands/events to app shell (instead of mutating GTK directly).
-- Context ownership/propagation policy to lock in Step 2:
+- Context ownership/propagation policy to lock in Step 1:
   - reduce opportunistic `context.Background()` usage in app/view runtime paths;
   - thread lifecycle/request contexts from controller to backend ports with explicit timeout policy at use-case boundaries.
 
@@ -340,7 +226,28 @@ Split `WhatsWhatApp` into:
 - Controller can be tested without GTK.
 - No shared mutable map without synchronization.
 
-## Step 3: Extract Chat Domain State from `view/chat.go` (Highest Risk)
+### Validation against current tree (2026-02-17)
+- Event/history/message/delete/contact/connection policy extraction is now in `internal/app`:
+  - `internal/app/controller.go`
+  - `internal/app/historysync.go`
+  - `internal/app/message_handler.go`
+  - `internal/app/navigation.go`
+- `whatswhat.go` now acts primarily as composition/shell wiring and delegates policy to app-layer services/coordinators.
+- Unsynchronized on-demand history map has been replaced with actor-owned request registry:
+  - `internal/app/request_registry.go`
+- Backend messaging API is use-case-shaped:
+  - `internal/ports/backend.go` now exposes `RequestHistory(...)` and `MarkConversationRead(...)`
+  - protocol-level value construction is kept inside `internal/adapters/whatsmeow/client.go`
+- Step 1 test coverage additions are in place:
+  - controller policy + contact merge + connection handling (`internal/app/controller_test.go`)
+  - history sync accounting and on-demand resolution (`internal/app/historysync_test.go`)
+  - message handling policy (`internal/app/message_handler_test.go`)
+  - navigation transition decisions (`internal/app/navigation_test.go`)
+  - request registry cancellation/concurrency/non-blocking behavior (`internal/app/request_registry_test.go`)
+- Full project test baseline re-verified after Step 1 extraction:
+  - `go test ./... -count=1` passes (with expected GTK/sqlite cgo warnings only).
+
+## Step 2: Extract Chat Domain State from `view/chat.go` (Highest Risk)
 
 ### Scope
 Move message/history/pending transitions into pure state reducer + effect descriptors.
@@ -378,7 +285,7 @@ From `ChatUiView`:
 - `view/chat.go` becomes renderer/event-wiring layer.
 - No direct DB/client mutation in UI callbacks.
 
-## Step 4: Presenter-ize Remaining Views
+## Step 3: Presenter-ize Remaining Views
 
 ### Scope
 Apply state/presenter split to ChatList/Profile/QR/Message views.
@@ -426,7 +333,7 @@ Apply state/presenter split to ChatList/Profile/QR/Message views.
 - Duplicate event/lifecycle plumbing is consolidated.
 - Views are thin and deterministic via presenter tests.
 
-## Step 5: Build Full Test Harness Layers
+## Step 4: Build Full Test Harness Layers
 
 ### Scope
 Create a layered harness with clear dependency boundaries.
@@ -455,7 +362,7 @@ Create a layered harness with clear dependency boundaries.
 - Default `go test ./...` remains fast and reliable.
 - GTK tests run only with `-tags=gtk_ui` and `xvfb-run`.
 
-## Step 6: CI Quality Gates and Migration Safety
+## Step 5: CI Quality Gates and Migration Safety
 
 ### Scope
 Harden CI and enforce incremental safety.
@@ -508,17 +415,16 @@ Define mobile runtime behavior for Alpine Linux phones: connection + notificatio
 
 ## Concrete Implementation Slices (PR-Sized)
 1. Dependency baseline update (`go.mod`/`go.sum`) and startup verification. (in progress: manual runtime smoke pending)
-2. Logging infrastructure package + app-wide migration. (completed)
-3. Backend/store ports + adapters + `UiParent` deconcretization + fake-driven seam tests. (completed)
-4. Controller extraction (contact/message/delete/history) + request registry synchronization. (next)
-5. Chat state reducer extraction + existing chat view adapted to renderer.
-6. ChatList presenter extraction.
-7. Profile presenter extraction + HTTP dependency seam.
-8. QR presenter extraction.
-9. Logout/profile visibility regression tests + QR transport/error matrix tests (unit-first).
-10. Testkit package + GTK-tagged harness + DB temp helpers.
-11. CI workflow updates and race/UI gate stabilization.
-12. Alpine mobile runtime split (`whatswhatd` + UI attach), OpenRC service packaging, and background notification validation.
+2. Backend/store ports + adapters + `UiParent` deconcretization + fake-driven seam tests. (completed)
+3. Controller extraction (contact/message/delete/history) + request registry synchronization. (completed)
+4. Chat state reducer extraction + existing chat view adapted to renderer.
+5. ChatList presenter extraction.
+6. Profile presenter extraction + HTTP dependency seam.
+7. QR presenter extraction.
+8. Logout/profile visibility regression tests + QR transport/error matrix tests (unit-first).
+9. Testkit package + GTK-tagged harness + DB temp helpers.
+10. CI workflow updates and race/UI gate stabilization.
+11. Alpine mobile runtime split (`whatswhatd` + UI attach), OpenRC service packaging, and background notification validation.
 
 ## Definition of Done
 - Unit tests cover:

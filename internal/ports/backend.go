@@ -55,9 +55,8 @@ type QRPort interface {
 type MessagingPort interface {
 	Download(context.Context, any) ([]byte, error)
 	SendText(context.Context, types.JID, string) (types.MessageID, time.Time, error)
-	SendHistorySyncRequest(context.Context, types.JID, *types.MessageInfo, int) (types.MessageID, error)
-	GenerateMessageID() types.MessageID
-	SendAppStateMarkRead(context.Context, types.JID, time.Time, bool) error
+	RequestHistory(context.Context, types.JID, int) (types.MessageID, error)
+	MarkConversationRead(context.Context, types.JID, time.Time, bool) error
 }
 
 type Client interface {

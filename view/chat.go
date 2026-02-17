@@ -651,10 +651,10 @@ func (ch *ChatUiView) consumeMessageLoadedChannel() {
 }
 
 func (ch *ChatUiView) chatLoadedMarkRead(chatJID types.JID, lastMessageTimestamp time.Time, read bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(ch.lifecycle.Context(), 3*time.Second)
 	defer cancel()
 	chat := ch.parent.GetMessagingPort()
-	err := chat.SendAppStateMarkRead(ctx, chatJID, lastMessageTimestamp, read)
+	err := chat.MarkConversationRead(ctx, chatJID, lastMessageTimestamp, read)
 	if err != nil {
 		logDebugf("Unable to mark conversation read: %s", err)
 		return
@@ -1094,7 +1094,7 @@ ready:
 	if info == nil {
 		logDebug("Timeout waiting for message request")
 		// timeout
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(ch.lifecycle.Context(), time.Second)
 		defer cancel()
 		context.AfterFunc(ctx, func() {
 			ch.statusRow.SetLoaded()
